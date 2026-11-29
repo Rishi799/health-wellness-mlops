@@ -14,7 +14,9 @@ Monitoring (Phase 3 Task 1 & Phase 4 Metrics):
 - Logging and metrics failures are fully isolated — they never affect prediction responses.
 """
 
+import base64
 import re
+import secrets
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -250,6 +252,70 @@ def model_info() -> Any:
     })
 
 
+def _unauthorized_metrics_response() -> Response:
+    """Return a 401 Unauthorized response requesting HTTP Basic credentials."""
+    return Response(
+        content="Unauthorized",
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        headers={"WWW-Authenticate": "Basic"},
+    )
+
+
+def _check_metrics_auth(request: Request) -> Response | None:
+    """Enforce optional HTTP Basic Authentication on the /metrics endpoint.
+
+    Returns ``None`` when the request is authorised (or when auth is not
+    configured).  Returns a 401 ``Response`` with ``WWW-Authenticate: Basic``
+    when credentials are missing, malformed, incomplete, or incorrect.
+
+    Fail-closed: if only *one* of ``METRICS_USER`` / ``METRICS_PASSWORD`` is
+    set, or either is empty, every request is rejected — metrics are never
+    exposed due to incomplete configuration.
+    """
+    configured_user = os.environ.get("METRICS_USER")
+    configured_password = os.environ.get("METRICS_PASSWORD")
+
+    # Both unset -> auth disabled (local development).
+    if configured_user is None and configured_password is None:
+        return None
+
+    # Only one set, or either empty -> fail closed.
+    if not configured_user or not configured_password:
+        return _unauthorized_metrics_response()
+
+    # Both set -> require valid Basic credentials.
+    auth_header = request.headers.get("Authorization")
+    if not auth_header:
+        return _unauthorized_metrics_response()
+
+    scheme, sep, raw_token = auth_header.strip().partition(" ")
+    token = raw_token.strip()
+    if sep != " " or scheme.lower() != "basic" or not token:
+        return _unauthorized_metrics_response()
+
+    try:
+        decoded = base64.b64decode(token, validate=True).decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        return _unauthorized_metrics_response()
+
+    provided_user, colon, provided_password = decoded.partition(":")
+    if colon != ":":
+        return _unauthorized_metrics_response()
+
+    # Compare UTF-8 bytes so non-ASCII inputs never raise TypeError in compare_digest.
+    user_ok = secrets.compare_digest(
+        provided_user.encode("utf-8"), configured_user.encode("utf-8")
+    )
+    pass_ok = secrets.compare_digest(
+        provided_password.encode("utf-8"), configured_password.encode("utf-8")
+    )
+
+    if not (user_ok and pass_ok):
+        return _unauthorized_metrics_response()
+
+    return None
+
+
 @app.get(
     "/metrics",
     summary="Prometheus metrics",
@@ -257,11 +323,22 @@ def model_info() -> Any:
         200: {
             "description": "Prometheus metrics in text exposition format",
             "content": {"text/plain": {}},
-        }
+        },
+        401: {
+            "description": "Unauthorized: missing or invalid Basic credentials",
+        },
     },
 )
-def get_metrics() -> Response:
-    """Expose Prometheus request, prediction, and model metadata metrics."""
+def get_metrics(request: Request) -> Response:
+    """Expose Prometheus request, prediction, and model metadata metrics.
+
+    When ``METRICS_USER`` and ``METRICS_PASSWORD`` are both configured,
+    HTTP Basic Authentication is required.  When both are unset, the
+    endpoint remains publicly accessible for local development.
+    """
+    auth_error = _check_metrics_auth(request)
+    if auth_error is not None:
+        return auth_error
     return Response(content=metrics.render(), media_type=CONTENT_TYPE_LATEST)
 
 

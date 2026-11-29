@@ -287,7 +287,7 @@ Each line is compact JSON (`separators=(",", ":")`) matching an entry such as:
 
 Grafana auto-provisions the Prometheus datasource (`monitoring/grafana/provisioning/datasources/prometheus.yml`, pointing to `http://prometheus:9090`) and loads dashboards from `/var/lib/grafana/dashboards` (`monitoring/grafana/provisioning/dashboards/dashboards.yml`).
 
-The dashboard (`monitoring/grafana/dashboards/health-wellness-api.json`) is titled **Health & Wellness API** (`uid: health-wellness-api`, default window `now-30m` to `now`) and defines seven panels:
+The dashboard (`monitoring/grafana/dashboards/health-wellness-api.json`) is titled **Health & Wellness API** (`uid: health-wellness-api`, default window `now-15m` to `now`) and defines seven panels:
 
 ```
 +-----------------------------------------------------------------------------------+
@@ -410,7 +410,62 @@ The public production API runs on Render's Free plan at `https://health-wellness
 
 ## 10. End-to-End Demonstration Procedure
 
-Follow these steps to demonstrate the monitoring stack end-to-end:
+### Live demo in 3 minutes
+
+```bash
+# 1. One-time setup (if not done already)
+cp .env.example .env              # then edit GRAFANA_ADMIN_PASSWORD
+dvc pull                          # fetch model + test data
+
+# 2. Launch everything — builds, starts, verifies, warms up, opens Grafana
+python -m scripts.monitoring_demo
+
+# 3. Watch the 7-panel dashboard update live (auto-refresh 5s)
+#    → Grafana opens automatically at:
+#      http://localhost:3000/d/health-wellness-api?refresh=5s&from=now-15m&to=now
+
+# 4. (Optional) Run the drift demo to show baseline vs. induced drift
+python -m scripts.drift_demo
+
+# 5. Tear down when finished (preserves Grafana named volume)
+python -m scripts.monitoring_demo --stop
+```
+
+### Quick Start (Automated)
+
+The `monitoring_demo.py` script automates the full startup, verification, warm-up, and browser-open workflow in one command:
+
+```bash
+# Start stack, warm up, and open Grafana in the browser
+python -m scripts.monitoring_demo
+
+# Start stack, warm up, and also run the drift demo
+python -m scripts.monitoring_demo --drift
+
+# Start without opening the browser
+python -m scripts.monitoring_demo --no-browser
+
+# Tear down the stack (preserving named volumes)
+python -m scripts.monitoring_demo --stop
+```
+
+The script performs these steps automatically:
+1. Checks Docker availability (`docker info`).
+2. Validates `.env` has a non-placeholder `GRAFANA_ADMIN_PASSWORD` (never printed).
+3. Runs `docker compose up -d --build --wait`.
+4. Polls `http://localhost:8000/health` for up to 180 seconds.
+5. Verifies the Prometheus `health-wellness-api` target is `UP`.
+6. Verifies Grafana health returns `ok`.
+7. Sends 150 valid rows + 5 invalid requests at 10 req/s from `data/processed/test.csv`.
+8. Opens the Grafana dashboard in the default browser (unless `--no-browser`).
+9. Prints API docs, Prometheus targets, and Grafana URLs.
+10. Optionally runs `python -m scripts.drift_demo` (with `--drift`).
+
+Missing Docker or an invalid `.env` password prints a useful message and exits with code 2.
+
+### Manual Procedure
+
+Follow these steps to demonstrate the monitoring stack end-to-end manually:
 
 1. **Pull DVC artifacts (`models/model.skops` and `data/processed/test.csv`)**:
    ```bash
