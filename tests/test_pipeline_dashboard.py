@@ -22,8 +22,9 @@ def test_builds_from_repository_evidence(tmp_path):
     assert "5,536 adults" in page
     assert "358 checks · 0 failed" in page
     assert "0.850" in page and "0.827" in page
-    assert "batch_shifted" in page and "negative_control" in page
-    assert not re.search(r"\bnan\b", page, re.IGNORECASE)  # no missing numbers rendered
+    assert "Induced drift" in page and "Negative control" in page
+    text = re.sub(r"data:image/[a-z]+;base64,[A-Za-z0-9+/=]+", "", page)  # ignore embedded images
+    assert not re.search(r"\bnan\b", text, re.IGNORECASE)  # no missing numbers rendered
 
 
 def test_every_stage_has_a_known_status_and_evidence():
