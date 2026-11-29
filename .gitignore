@@ -19,6 +19,8 @@ logs/
 !/artifacts/.gitignore
 reports/drift/**/*.html
 reports/drift/*.html
+reports/drift/demo/
+reports/pipeline_dashboard/
 reports/retraining/**/*.png
 reports/retraining/*.png
 reports/explanations/**/*.png

@@ -149,6 +149,15 @@ The 21 November audit independently reproduced the saved metrics, verified data/
 
 The 26 November live rehearsal replayed 1,298 successful predictions through Compose and generated the Evidently report from the API-written log. It found 10 of 21 features drifting and no prediction drift. See the [verification](reports/drift/live_loop/verification.json), [screenshot](reports/drift/live_loop/evidently-live-loop.jpg) and [four-minute demo](docs/phase3-demo-rishabh.md).
 
+**Phase 3 review deliverables** — mapped step by step in [docs/phase3-deliverables.md](docs/phase3-deliverables.md):
+
+| Deliverable | How to show it |
+| --- | --- |
+| Induce drift and show detection | `python -m scripts.drift_demo` (live through the API; `--offline` without Docker): baseline traffic 5/21 features drift, no retrain; induced drift 16/21 + prediction drift, retrain requested |
+| Model versioning and why | MLflow registry v1 · v2 `champion` · v3 `challenger`; DVC data versions; GHCR image per commit; Git release tags; live `/model-info` |
+| Complete MLOps pipeline dashboard | `python -m scripts.build_pipeline_dashboard --live --registry` → `reports/pipeline_dashboard/index.html` (12 stages, each read from its evidence file; also a CI artifact) plus Grafana for the live service |
+| Governance and its justification | [governance.md](docs/governance.md): owners, reviewed changes, quality gate, human release approval (keep v2, approved 28 Nov 2026), fairness, privacy, audit trail, rollback |
+
 ## Setup & Quickstart
 
 ### 1. Local development
