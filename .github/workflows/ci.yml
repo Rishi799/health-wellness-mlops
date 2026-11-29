@@ -127,6 +127,21 @@ jobs:
           path: reports/drift/ci/
           if-no-files-found: warn
 
+      # One page showing every pipeline stage (data → validation → training →
+      # registry → quality gate → CI/CD → monitoring → trigger → governance),
+      # built offline from the evidence files of this exact commit.
+      - name: Build MLOps pipeline dashboard
+        if: always()
+        run: python -m scripts.build_pipeline_dashboard --out reports/pipeline_dashboard
+
+      - name: Upload MLOps pipeline dashboard
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: mlops-pipeline-dashboard
+          path: reports/pipeline_dashboard/
+          if-no-files-found: warn
+
   # Builds the real Docker image, starts it and makes one prediction (smoke test),
   # so a broken image is caught before merge. Runs only after the tests pass.
   docker:

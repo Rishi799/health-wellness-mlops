@@ -11,6 +11,12 @@ page fixes the order, the hand-offs, the preparation and the fallback plan.
 | 4 | 3.5–4 min | Rhea | Challenger vs champion, release decision, trigger sensitivity, governance | [phase3-demo-rhea.md](phase3-demo-rhea.md) |
 | 5 | 2 min | Rishi | CI feedback loop, overall results, limitations, close | below |
 
+**Review deliverables:** the four items the review asks for (induced drift, model
+versioning, the complete pipeline dashboard, governance) are mapped to demo steps
+in [phase3-deliverables.md](phase3-deliverables.md). Show the pipeline dashboard
+(`reports/pipeline_dashboard/index.html`) in the opening and run
+`python -m scripts.drift_demo` during Rishabh's segment.
+
 **Hand-offs:** all three segment scripts already follow this order — Niranjan
 opens with "Thanks Rishi" and ends with "Over to you, Rishabh"; Rishabh hands
 over to Rhea; Rhea hands back to Rishi.
