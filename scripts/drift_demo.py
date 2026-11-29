@@ -103,8 +103,8 @@ def ensure_shifted_batch(
     if target.exists():
         return target
 
-    target.parent.mkdir(parents=True, exist_ok=True)
     shifted = generate_shifted_batch(source_path, seed=seed)
+    target.parent.mkdir(parents=True, exist_ok=True)
     shifted.to_csv(target, index=False, lineterminator="\n")
     return target
 
@@ -129,7 +129,7 @@ def new_log_lines(path: Path, start: int, expected: int, wait: float = 15.0) -> 
 def run_scenario(name: str, source: Path, out: Path, *, limit: int, live: bool, api_url: str,
                  log_path: Path, rate: float) -> dict:
     if name == "induced_drift" and not source.exists():
-        ensure_shifted_batch(source)
+        ensure_shifted_batch(source, SCENARIOS["baseline"])
     folder = out / name
     folder.mkdir(parents=True, exist_ok=True)
     sample = pd.read_csv(source).head(limit)
@@ -168,7 +168,6 @@ def run_scenario(name: str, source: Path, out: Path, *, limit: int, live: bool, 
 
 
 def main(argv: list[str] | None = None) -> int:
-    ensure_shifted_batch()
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--offline", action="store_true", help="use the CSV files directly (no running API)")
     parser.add_argument("--api-url", default="http://localhost:8000")
@@ -181,6 +180,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.limit < 50:
         parser.error("--limit must be at least 50 rows for a meaningful drift estimate")
 
+    ensure_shifted_batch(SCENARIOS["induced_drift"], SCENARIOS["baseline"])
     results = [run_scenario(name, source, args.out, limit=args.limit, live=not args.offline,
                             api_url=args.api_url, log_path=args.log, rate=args.rate)
                for name, source in SCENARIOS.items()]

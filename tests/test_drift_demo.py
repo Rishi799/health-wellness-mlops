@@ -28,6 +28,20 @@ def test_limit_below_fifty_is_rejected():
         drift_demo.main(["--offline", "--limit", "10"])
 
 
+def test_limit_below_fifty_does_not_prepare_shifted_batch(monkeypatch):
+    called = False
+
+    def fail_if_called(*args, **kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("ensure_shifted_batch should not run before CLI validation")
+
+    monkeypatch.setattr(drift_demo, "ensure_shifted_batch", fail_if_called)
+    with pytest.raises(SystemExit):
+        drift_demo.main(["--offline", "--limit", "10"])
+    assert not called
+
+
 def test_shifted_batch_generation(tmp_path):
     source_path = drift_demo.SCENARIOS["baseline"]
     if not source_path.exists():
