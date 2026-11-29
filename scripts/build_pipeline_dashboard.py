@@ -20,8 +20,11 @@ import csv
 import html
 import io
 import json
+import os
 import re
 import subprocess
+import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -33,6 +36,24 @@ MLFLOW_API = "https://dagshub.com/Rishi799/health-wellness-mlops.mlflow/api/2.0/
 MLFLOW_UI = "https://dagshub.com/Rishi799/health-wellness-mlops.mlflow"
 MODEL_NAME = "cardiometabolic-risk-model"
 GRAFANA_SNAPSHOT = "reports/phase3/screenshots/01-overall-dashboard.png"
+DAGSHUB_URL = "https://dagshub.com/Rishi799/health-wellness-mlops"
+
+# Every external link on the dashboard, in one place. Override any entry with an
+# environment variable, e.g.  MS_LINK_GRAFANA=http://192.168.1.20:3000
+LINKS = {
+    "repo": REPO_URL,
+    "dagshub": DAGSHUB_URL,
+    "dagshub_data": f"{DAGSHUB_URL}/src/main/data",
+    "dagshub_experiments": f"{DAGSHUB_URL}/experiments",
+    "dagshub_models": f"{DAGSHUB_URL}/models",
+    "mlflow": MLFLOW_UI,
+    "mlflow_models": f"{MLFLOW_UI}/#/models/{MODEL_NAME}",
+    "api": LIVE_API,
+    "api_docs": f"{LIVE_API}/docs",
+    "api_local": "http://localhost:8000",
+    "grafana": "http://localhost:3000",
+}
+LINKS.update({k: os.environ[f"MS_LINK_{k.upper()}"].rstrip("/") for k in LINKS if os.environ.get(f"MS_LINK_{k.upper()}")})
 
 PASS, WARN, FAIL, INFO, MISSING = "pass", "warn", "fail", "info", "missing"
 
@@ -107,6 +128,127 @@ def snapshot_data_uri(root: Path, rel: str = GRAFANA_SNAPSHOT, width: int = 1100
     return "data:image/jpeg;base64," + base64.b64encode(data).decode("ascii")
 
 
+def post_json(url: str, body: dict, timeout: float = 60):
+    try:
+        request = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"),
+                                         headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310 - fixed HTTPS URL
+            return json.loads(response.read().decode("utf-8"))
+    except Exception:
+        return None
+
+
+def fetch_mlflow_runs() -> list[dict] | None:
+    """Active runs of the model-comparison experiment (public, read-only MLflow API)."""
+    result = post_json(f"{MLFLOW_API}/runs/search", {"experiment_ids": ["1"], "max_results": 50, "run_view_type": "ACTIVE_ONLY"})
+    if not result:
+        return None
+    runs = []
+    for run in result.get("runs", []):
+        info, rdata = run.get("info", {}), run.get("data", {})
+        metrics = {m["key"]: m["value"] for m in rdata.get("metrics", [])}
+        params = {p["key"]: p["value"] for p in rdata.get("params", [])}
+        tags = {t["key"]: t["value"] for t in rdata.get("tags", [])}
+        start, end = info.get("start_time"), info.get("end_time")
+        runs.append({"run_id": info.get("run_id", ""), "name": info.get("run_name") or tags.get("mlflow.runName", ""),
+                     "status": info.get("status", ""), "start": start, "seconds": (end - start) / 1000 if start and end else None,
+                     "metrics": metrics, "params": params, "commit": tags.get("git_commit", "")})
+    return sorted(runs, key=lambda r: -(r["metrics"].get("roc_auc") or 0))
+
+
+def fetch_ci_runs(limit: int = 12) -> list[dict] | None:
+    """Recent GitHub Actions workflow runs (public API, unauthenticated)."""
+    result = fetch_json(f"https://api.github.com/repos/Rishi799/health-wellness-mlops/actions/runs?per_page={limit}")
+    if not result or "workflow_runs" not in result:
+        return None
+    runs = []
+    for r in result["workflow_runs"]:
+        started, updated = r.get("run_started_at"), r.get("updated_at")
+        seconds = None
+        try:
+            seconds = (datetime.fromisoformat(updated.replace("Z", "+00:00")) - datetime.fromisoformat(started.replace("Z", "+00:00"))).total_seconds()
+        except Exception:
+            pass
+        runs.append({"name": r.get("name"), "title": r.get("display_title"), "branch": r.get("head_branch"), "event": r.get("event"),
+                     "status": r.get("status"), "conclusion": r.get("conclusion"), "sha": (r.get("head_sha") or "")[:7],
+                     "started": started, "seconds": seconds, "url": r.get("html_url"), "number": r.get("run_number")})
+    return runs
+
+
+def parse_dvc_stages(root: Path) -> list[dict]:
+    try:
+        import yaml
+        stages_def = (yaml.safe_load(read_text(root, "dvc.yaml")) or {}).get("stages", {})
+    except Exception:
+        return []
+    rows = []
+    for name, spec in stages_def.items():
+        spec = spec or {}
+        outs = [o if isinstance(o, str) else next(iter(o)) for o in spec.get("outs", [])]
+        rows.append({"name": name, "cmd": spec.get("cmd", ""), "deps": len(spec.get("deps", [])), "outs": outs,
+                     "cycle": "2021–23" if "2021" in name or name.startswith("production") else "2017–18"})
+    return rows
+
+
+def export_simulator(root: Path):
+    """Champion coefficients for the playground's offline fallback.
+
+    The served model is median/most-frequent imputation, standard scaling, one-hot
+    encoding and logistic regression, so the browser can reproduce /predict exactly.
+    The export is checked against the real model and dropped if it does not match.
+    """
+    model_path, info_path = root / "models/model.skops", root / "models/model_info.json"
+    if not model_path.exists() or not info_path.exists():
+        return None
+    try:
+        import math
+        import sys
+        if str(root) not in sys.path:
+            sys.path.insert(0, str(root))
+        import pandas as pd
+        from src.api.predictor import Predictor
+        pred = Predictor(model_path, info_path)
+        pred.load()
+        pre, clf = pred.model.named_steps["preprocessing"], pred.model.named_steps["classifier"]
+        cols = {name: list(c) for name, _, c in pre.transformers_ if name in ("numeric", "categorical")}
+        num, cat = pre.named_transformers_["numeric"], pre.named_transformers_["categorical"]
+        imp, sc = num.named_steps["imputer"], num.named_steps["scaler"]
+        cimp, enc = cat.named_steps["imputer"], cat.named_steps["onehot"]
+
+        def plain(v):
+            return v.item() if hasattr(v, "item") else v
+        sim = {"version": pred.model_version, "threshold": float(pred.model_info.get("decision_threshold", 0.5)),
+               "intercept": float(clf.intercept_[0]), "coef": [float(c) for c in clf.coef_[0]],
+               "numeric": [{"name": n, "median": float(imp.statistics_[i]), "mean": float(sc.mean_[i]), "scale": float(sc.scale_[i])}
+                           for i, n in enumerate(cols["numeric"])],
+               "categorical": [{"name": n, "fill": plain(cimp.statistics_[i]), "categories": [plain(c) for c in enc.categories_[i]]}
+                               for i, n in enumerate(cols["categorical"])]}
+        if len(sim["coef"]) != len(sim["numeric"]) + sum(len(c["categories"]) for c in sim["categorical"]):
+            return None
+
+        def score(row):
+            z, k = sim["intercept"], 0
+            for f in sim["numeric"]:
+                v = row.get(f["name"])
+                z += sim["coef"][k] * (((f["median"] if v is None else v) - f["mean"]) / f["scale"])
+                k += 1
+            for f in sim["categorical"]:
+                v = row.get(f["name"])
+                v = f["fill"] if v is None else v
+                for c in f["categories"]:
+                    z += sim["coef"][k] * (1.0 if str(c) == str(v) or (isinstance(c, float) and c == v) else 0.0)
+                    k += 1
+            return 1 / (1 + math.exp(-z))
+        for preset in PLAYGROUND_PRESETS.values():
+            row = {f: preset["values"].get(f) for f in pred.features}
+            real = float(pred.model.predict_proba(pd.DataFrame([{k: (float("nan") if v is None else v) for k, v in row.items()}])[pred.features])[0, 1])
+            if abs(real - score(row)) > 1e-6:
+                return None
+        return sim
+    except Exception:
+        return None
+
+
 def collect(root: Path, live: bool = False, registry: bool = False, api_url: str = LIVE_API) -> dict:
     """Gather every stage's status and key facts from the evidence files."""
     data = {"generated": datetime.now(timezone.utc).strftime("%d %b %Y, %H:%M UTC"), "commit": git_commit(root)}
@@ -144,12 +286,29 @@ def collect(root: Path, live: bool = False, registry: bool = False, api_url: str
     data["cd_workflow"] = bool(read_text(root, ".github/workflows/cd.yml"))
     data["dashboard_json"] = (root / "monitoring/grafana/dashboards/health-wellness-api.json").exists()
     data["grafana_snapshot"] = snapshot_data_uri(root)
+    data["simulator"] = export_simulator(root)
+    data["roc_png"] = snapshot_data_uri(root, "reports/figures/ml_roc_curve.png", 900)
+    data["calibration_png"] = snapshot_data_uri(root, "reports/figures/calibration.png", 900)
+    data["validation_raw"] = validation
+    data["validation_2021"] = load_json(root, "reports/validation_2021-2023.json")
+    data["training"] = load_json(root, "reports/retraining/training.json")
+    data["dvc_stages"] = parse_dvc_stages(root)
+    data["drift_sets"] = {}
+    for name in ("batch_01", "batch_02", "batch_03", "batch_04", "batch_05", "batch_06", "batch_shifted",
+                 "full_production", "negative_control", "live_loop"):
+        summary = load_json(root, f"reports/drift/{name}/drift_summary.json")
+        if summary:
+            data["drift_sets"][name] = summary
+    data["flags"] = {"live": live, "registry": registry}
+    data["mode"] = "file"
 
     data["live"] = None
     if live:
         health, info = fetch_json(f"{api_url}/health"), fetch_json(f"{api_url}/model-info")
         data["live"] = {"health": health, "info": info, "url": api_url}
     data["registry"] = fetch_registry() if registry else None
+    data["mlflow_runs"] = fetch_mlflow_runs() if registry else None
+    data["ci_runs"] = fetch_ci_runs() if live else None
     return data
 
 
@@ -270,354 +429,1365 @@ def stages(d: dict) -> list[dict]:
     return out
 
 
-# ------------------------------------------------------------------ SVG charts
-def _bar_chart(rows, series, max_value=1.0, ticks=(0, 0.25, 0.5, 0.75, 1.0), label_w=170, width=1140,
-               row_h=38, threshold=None, threshold_label="", value_fmt="{:.2f}"):
-    """Horizontal grouped bar chart. rows: [(label, [values...], note)], series: [(name, css_class)]."""
-    e = html.escape
-    plot_w = width - label_w - 56
-    bar_h = max(8, (row_h - 10) / len(series))
-    height = 28 + len(rows) * row_h + 10
-    x = lambda value: label_w + plot_w * (value / max_value)  # noqa: E731
-    parts = [f'<svg class="chart" viewBox="0 0 {width} {height}" role="img" preserveAspectRatio="xMinYMin meet">']
-    for t in ticks:
-        parts.append(f'<line class="grid" x1="{x(t):.1f}" x2="{x(t):.1f}" y1="20" y2="{height - 8}"/>'
-                     f'<text class="tick" x="{x(t):.1f}" y="13" text-anchor="middle">{e(value_fmt.format(t))}</text>')
-    for i, (label, values, note) in enumerate(rows):
-        top = 26 + i * row_h
-        parts.append(f'<text class="label" x="{label_w - 10}" y="{top + row_h / 2:.1f}" text-anchor="end" dominant-baseline="middle">{e(label)}</text>')
-        for j, value in enumerate(values):
-            y = top + 3 + j * bar_h
-            cls = series[j][1] if not callable(series[j][1]) else series[j][1](value)
-            parts.append(f'<rect class="{cls}" x="{label_w}" y="{y:.1f}" width="{max(1.5, x(value) - label_w):.1f}" height="{bar_h - 2:.1f}" rx="2">'
-                         f'<title>{e(label)} — {e(series[j][0])}: {e(value_fmt.format(value))}</title></rect>'
-                         f'<text class="val" x="{x(value) + 5:.1f}" y="{y + (bar_h - 2) / 2:.1f}" dominant-baseline="middle">{e(value_fmt.format(value))}{e(note) if j == len(values) - 1 and note else ""}</text>')
-    if threshold is not None:
-        parts.append(f'<line class="threshold" x1="{x(threshold):.1f}" x2="{x(threshold):.1f}" y1="20" y2="{height - 8}"/>'
-                     f'<text class="threshold-label" x="{x(threshold) + 4:.1f}" y="{height - 12}">{e(threshold_label)}</text>')
-    parts.append("</svg>")
-    return "".join(parts)
-
-
-def _legend(series):
-    return '<div class="legend">' + "".join(f'<span><i class="sw {cls}"></i>{html.escape(name)}</span>' for name, cls in series) + "</div>"
-
-
-# ------------------------------------------------------------------ the heartbeat pipeline strip
+# ------------------------------------------------------------------ presentation helpers
 SYMBOL = {PASS: "✓", WARN: "!", FAIL: "✕", INFO: "i", MISSING: "?"}
-WORD = {PASS: "Pass", WARN: "Needs attention", FAIL: "Fail", INFO: "Information", MISSING: "Evidence missing"}
+WORD = {PASS: "Pass", WARN: "Needs review", FAIL: "Fail", INFO: "Info", MISSING: "No evidence"}
+esc = html.escape
+
+ICONS = {  # 24x24 stroke icons in a minimal line style
+    "overview": '<rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/>',
+    "pipeline": '<circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M6 8.5v3a3 3 0 0 0 3 3h6a3 3 0 0 1 3 3"/><circle cx="18" cy="6" r="2.5"/><path d="M8.5 6h7"/>',
+    "quality": '<path d="M12 3l7 3v5c0 4.5-3 8.3-7 10-4-1.7-7-5.5-7-10V6z"/><path d="m9 12 2 2 4-4"/>',
+    "performance": '<path d="M3 3v18h18"/><path d="m7 15 4-4 3 3 5-6"/>',
+    "drift": '<path d="M2 12c2-3 4-3 6 0s4 3 6 0 4-3 6 0"/><path d="M2 18c2-3 4-3 6 0s4 3 6 0 4-3 6 0"/><path d="M2 6c2-3 4-3 6 0s4 3 6 0 4-3 6 0"/>',
+    "experiments": '<path d="M9 3h6"/><path d="M10 3v6L4.5 18.5A1.5 1.5 0 0 0 5.8 21h12.4a1.5 1.5 0 0 0 1.3-2.5L14 9V3"/><path d="M7 15h10"/>',
+    "registry": '<path d="M21 8 12 3 3 8l9 5z"/><path d="m3 13 9 5 9-5"/><path d="m3 18 9 5 9-5" opacity=".0"/>',
+    "cicd": '<path d="M21 12a9 9 0 1 1-3-6.7"/><path d="M21 4v5h-5"/>',
+    "reports": '<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6"/><path d="M8 13h8M8 17h5"/>',
+    "settings": '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>',
+    "refresh": '<path d="M21 12a9 9 0 0 1-15.5 6.2L3 16"/><path d="M3 12A9 9 0 0 1 18.5 5.8L21 8"/><path d="M21 3v5h-5M3 21v-5h5"/>',
+    "menu": '<path d="M4 6h16M4 12h16M4 18h16"/>',
+    "external": '<path d="M14 3h7v7"/><path d="M10 14 21 3"/><path d="M21 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5"/>',
+    "info": '<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/>',
+    "search": '<circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/>',
+    "play": '<circle cx="12" cy="12" r="9"/><path d="m10 8.5 5.5 3.5-5.5 3.5z"/>',
+    "dagshub": '<path d="M12 3v6"/><circle cx="12" cy="11" r="2"/><path d="M12 13v8M5 8l5 3M19 8l-5 3"/>',
+    "mlflow": '<path d="M4 19V5"/><path d="M4 19h16"/><path d="m7 15 3-4 3 2 5-6"/>',
+    "docs": '<path d="M4 4h10l6 6v10H4z"/><path d="M14 4v6h6"/><path d="M8 14h8M8 17h5"/>',
+    "grafana": '<path d="M3 12h3l2-6 4 12 2-6h7"/>',
+    "github": '<path d="M9 19c-4 1.5-4-2-6-2.5m12 4.5v-3.5c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.6 4.6 0 0 0-1.3-3.2 4.2 4.2 0 0 0-.1-3.2s-1-.3-3.3 1.3a11.4 11.4 0 0 0-6 0C6.9 2.8 5.8 3.1 5.8 3.1a4.2 4.2 0 0 0-.1 3.2A4.6 4.6 0 0 0 4.4 9.5c0 4.6 2.7 5.7 5.5 6-.6.6-.6 1.2-.5 2V21"/>',
+    "logo": '<path d="M2 12h4l2-5 4 10 2-5h8"/>',
+}
 
 
-def _pipeline_strip(items) -> str:
-    """The pipeline as a vital-signs trace: one node per stage, phase bands behind."""
-    e = html.escape
-    n, width, height, pad = len(items), 1200, 190, 40
-    step = (width - 2 * pad) / (n - 1)
-    xs = [pad + i * step for i in range(n)]
-    base = 88
-    # phase bands
-    parts = [f'<svg class="strip" viewBox="0 0 {width} {height}" role="img" aria-label="Pipeline stages and their status">']
-    for phase, label in ((1, "Phase 1 · development"), (2, "Phase 2 · production"), (3, "Phase 3 · monitoring and governance")):
-        idx = [i for i, s in enumerate(items) if s["phase"] == phase]
-        if not idx:
-            continue
-        x0, x1 = xs[idx[0]] - step / 2 + 4, xs[idx[-1]] + step / 2 - 4
-        parts.append(f'<rect class="band band{phase}" x="{max(4, x0):.1f}" y="8" width="{min(width - 4, x1) - max(4, x0):.1f}" height="{height - 16}" rx="10"/>'
-                     f'<text class="band-label" x="{max(4, x0) + 12:.1f}" y="28">{e(label)}</text>')
-    # heartbeat trace: flat line with a beat between each node
-    path = [f"M {pad - 20} {base}"]
-    for i in range(n - 1):
-        a, b = xs[i], xs[i + 1]
-        m = (a + b) / 2
-        path += [f"L {m - 18:.1f} {base}", f"L {m - 10:.1f} {base - 6}", f"L {m - 4:.1f} {base + 14}",
-                 f"L {m + 4:.1f} {base - 26}", f"L {m + 10:.1f} {base + 6}", f"L {m + 18:.1f} {base}"]
-    path.append(f"L {width - pad + 20} {base}")
-    parts.append(f'<path class="trace" d="{" ".join(path)}"/>')
-    for x, s in zip(xs, items):
-        parts.append(f'<a href="#{s["id"]}" class="node {s["status"]}" aria-label="{e(s["name"])}: {WORD[s["status"]]}">'
-                     f'<circle cx="{x:.1f}" cy="{base}" r="15"/><text class="glyph" x="{x:.1f}" y="{base + 1}" text-anchor="middle" dominant-baseline="middle">{SYMBOL[s["status"]]}</text>'
-                     f'<text class="node-label" x="{x:.1f}" y="{base + 38}" text-anchor="middle">{e(s["short"])}</text></a>')
-    parts.append("</svg>")
-    return "".join(parts)
+def icon(name: str, size: int = 18) -> str:
+    return (f'<svg class="ic" width="{size}" height="{size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
+            f'stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">{ICONS[name]}</svg>')
 
 
-# ------------------------------------------------------------------ page
+def tip(text: str) -> str:
+    return f'<span class="tipicon" tabindex="0" data-tip="{esc(text)}">{icon("info", 14)}</span>'
+
+
+def empty_state(title: str, hint: str) -> str:
+    return f'<div class="empty"><strong>{esc(title)}</strong><span>{esc(hint)}</span></div>'
+
+
+def card(title: str, body: str, sub: str = "", extra_class: str = "", info: str = "", takeaway: str = "",
+         anchor: str = "") -> str:
+    head = (f'<div class="card-head"><h3>{esc(title)}{tip(info) if info else ""}</h3>'
+            + (f'<p class="takeaway">{esc(takeaway)}</p>' if takeaway else "")
+            + (f'<p class="sub">{esc(sub)}</p>' if sub else "") + "</div>")
+    ident = f' id="{esc(anchor)}"' if anchor else ""
+    return f'<section class="card {extra_class}"{ident}>{head}{body}</section>'
+
+
+def pct(value, digits=0):
+    return "—" if value is None else f"{value * 100:.{digits}f}%"
+
+
+def nice_date(iso: str | None) -> str:
+    if not iso:
+        return "—"
+    try:
+        return datetime.fromisoformat(str(iso).replace("Z", "+00:00")).strftime("%d %b %Y, %H:%M UTC")
+    except ValueError:
+        return str(iso)
+
+
+def duration(seconds) -> str:
+    if seconds is None:
+        return "—"
+    seconds = int(round(seconds))
+    return f"{seconds // 60}m {seconds % 60:02d}s" if seconds >= 60 else f"{seconds}s"
+
+
+DATASET_NAMES = {"batch_shifted": "Induced drift", "negative_control": "Negative control", "full_production": "All 2021–23 data",
+                 "live_loop": "Live API log", **{f"batch_0{i}": f"Batch 0{i}" for i in range(1, 10)}}
+
+
+# ------------------------------------------------------------------ charts (inline SVG, theme-aware)
+def hbar_chart(rows, series, max_value=1.0, ticks=(0, 0.25, 0.5, 0.75, 1.0), fmt="{:.2f}", label_w=170,
+               width=1040, row_h=34, threshold=None, threshold_label=""):
+    """rows: [(label, [values])]; series: [(name, css_class_or_callable)]."""
+    plot_w = width - label_w - 60
+    bar_h = max(9, (row_h - 12) / len(series))
+    height = 30 + len(rows) * row_h + 8
+    x = lambda v: label_w + plot_w * (max(0.0, v) / max_value)  # noqa: E731
+    out = [f'<svg class="chart" viewBox="0 0 {width} {height}" role="img">']
+    for t in ticks:
+        out.append(f'<line class="grid" x1="{x(t):.1f}" x2="{x(t):.1f}" y1="22" y2="{height - 6}"/>'
+                   f'<text class="axis" x="{x(t):.1f}" y="14" text-anchor="middle">{esc(fmt.format(t))}</text>')
+    for i, (label, values) in enumerate(rows):
+        top = 28 + i * row_h
+        out.append(f'<text class="cat" x="{label_w - 12}" y="{top + row_h / 2 - 2:.1f}" text-anchor="end" dominant-baseline="middle">{esc(label)}</text>')
+        for j, value in enumerate(values):
+            if value is None:
+                continue
+            cls = series[j][1](value) if callable(series[j][1]) else series[j][1]
+            y = top + 2 + j * bar_h
+            out.append(f'<rect class="bar {cls}" x="{label_w}" y="{y:.1f}" width="{max(2, x(value) - label_w):.1f}" height="{bar_h - 3:.1f}" rx="2" '
+                       f'data-tip="{esc(label)} · {esc(series[j][0])}: {esc(fmt.format(value))}"/>')
+            if not (value == 0 and any(v == 0 for v in values[:j] if v is not None)):
+                out.append(f'<text class="val" x="{x(value) + 6:.1f}" y="{y + (bar_h - 3) / 2:.1f}" dominant-baseline="middle">{esc(fmt.format(value))}</text>')
+    if threshold is not None:
+        out.append(f'<line class="limit" x1="{x(threshold):.1f}" x2="{x(threshold):.1f}" y1="22" y2="{height - 6}"/>'
+                   f'<text class="limit-label" x="{x(threshold) + 5:.1f}" y="{height - 10}">{esc(threshold_label)}</text>')
+    out.append("</svg>")
+    return "".join(out)
+
+
+def line_chart(labels, series, y_min=0.0, y_max=1.0, ticks=(0, 0.25, 0.5, 0.75, 1.0), fmt="{:.2f}", width=1040, height=300,
+               threshold=None, threshold_label=""):
+    """series: [(name, css_class, [values])]."""
+    left, right, top, bottom = 52, 20, 16, 34
+    pw, ph = width - left - right, height - top - bottom
+    xs = [left + (pw * i / max(1, len(labels) - 1)) for i in range(len(labels))]
+    y = lambda v: top + ph * (1 - (v - y_min) / (y_max - y_min))  # noqa: E731
+    out = [f'<svg class="chart" viewBox="0 0 {width} {height}" role="img">']
+    for t in ticks:
+        out.append(f'<line class="grid" x1="{left}" x2="{width - right}" y1="{y(t):.1f}" y2="{y(t):.1f}"/>'
+                   f'<text class="axis" x="{left - 8}" y="{y(t):.1f}" text-anchor="end" dominant-baseline="middle">{esc(fmt.format(t))}</text>')
+    for xi, label in zip(xs, labels):
+        out.append(f'<text class="axis" x="{xi:.1f}" y="{height - 12}" text-anchor="middle">{esc(label)}</text>')
+    if threshold is not None:
+        out.append(f'<line class="limit" x1="{left}" x2="{width - right}" y1="{y(threshold):.1f}" y2="{y(threshold):.1f}"/>'
+                   f'<text class="limit-label" x="{width - right - 4}" y="{y(threshold) - 6:.1f}" text-anchor="end">{esc(threshold_label)}</text>')
+    for name, cls, values in series:
+        pts = [(xi, y(v)) for xi, v in zip(xs, values) if v is not None]
+        out.append(f'<polyline class="line {cls}" points="{" ".join(f"{a:.1f},{b:.1f}" for a, b in pts)}"/>')
+        for (xi, yi), label, v in zip(pts, labels, values):
+            out.append(f'<circle class="pt {cls}" cx="{xi:.1f}" cy="{yi:.1f}" r="4" data-tip="{esc(label)} · {esc(name)}: {esc(fmt.format(v))}"/>')
+    out.append("</svg>")
+    return "".join(out)
+
+
+def donut(parts, center_value, center_label, size=170):
+    """parts: [(label, value, css_class)]."""
+    total = sum(v for _, v, _ in parts) or 1
+    r, c = 62, size / 2
+    circumference = 2 * 3.14159265 * r
+    offset = 0.0
+    out = [f'<svg class="donut" viewBox="0 0 {size} {size}" width="{size}" height="{size}" role="img">',
+           f'<circle cx="{c}" cy="{c}" r="{r}" class="donut-track"/>']
+    for label, value, cls in parts:
+        length = circumference * value / total
+        out.append(f'<circle cx="{c}" cy="{c}" r="{r}" class="donut-seg {cls}" stroke-dasharray="{length:.2f} {circumference - length:.2f}" '
+                   f'stroke-dashoffset="{-offset:.2f}" transform="rotate(-90 {c} {c})" data-tip="{esc(label)}: {value:,} ({value / total:.1%})"/>')
+        offset += length
+    out.append(f'<text x="{c}" y="{c - 4}" text-anchor="middle" class="donut-value">{esc(center_value)}</text>'
+               f'<text x="{c}" y="{c + 16}" text-anchor="middle" class="donut-label">{esc(center_label)}</text></svg>')
+    return "".join(out)
+
+
+def legend(items):
+    return '<div class="legend">' + "".join(f'<span><i class="sw {cls}"></i>{esc(name)}</span>' for name, cls in items) + "</div>"
+
+
+def heatmap(row_labels, col_labels, matrix, threshold=0.1, vmax=0.4):
+    head = "".join(f'<th scope="col">{esc(c)}</th>' for c in col_labels)
+    body = ""
+    for label, row in zip(row_labels, matrix):
+        cells = ""
+        for col, value in zip(col_labels, row):
+            if value is None:
+                cells += '<td class="hm-cell hm-na">—</td>'
+                continue
+            level = min(1.0, value / vmax)
+            flag = " hm-hot" if value >= threshold else ""
+            cells += (f'<td class="hm-cell{flag}" style="--lvl:{level:.2f}" data-tip="{esc(label)} · {esc(col)}: distance {value:.3f}'
+                      f'{" (drifted)" if value >= threshold else ""}">{value:.2f}</td>')
+        body += f'<tr><th scope="row">{esc(label)}</th>{cells}</tr>'
+    return f'<div class="table-wrap"><table class="heatmap"><thead><tr><th></th>{head}</tr></thead><tbody>{body}</tbody></table></div>'
+
+
+# ------------------------------------------------------------------ pages
+NAV = [("overview", "Overview", "overview"), ("drift", "Drift monitoring", "drift"),
+       ("pipeline", "End-to-end flow", "pipeline"), ("data-quality", "Data quality", "quality"), ("experiments", "Experiments", "experiments"),
+       ("performance", "Model performance", "performance"), ("registry", "Model registry", "registry"),
+       ("playground", "API Playground", "play"), ("cicd", "CI/CD", "cicd"), ("reports", "Reports", "reports"), ("settings", "Settings", "settings")]
+NAV_GROUPS = [("Monitor", ["overview", "drift"]), ("Pipeline", ["pipeline", "data-quality", "experiments"]),
+              ("Models", ["performance", "registry", "playground"]), ("Operations", ["cicd", "reports", "settings"])]
+
+
+def worst(*statuses):
+    for level in (FAIL, WARN, MISSING, INFO, PASS):
+        if level in statuses:
+            return level
+    return MISSING
+
+
+def stepper(d, items) -> str:
+    """Persistent six-step lifecycle bar; each step shows real status and links to its page."""
+    by = {s["id"]: s for s in items}
+    v, q, info = d.get("validation"), d.get("quality"), d.get("model_info")
+    models = d.get("models") or []
+    live = (d.get("live") or {}).get("health") or {}
+    full = d.get("drift_sets", {}).get("full_production")
+    steps = [
+        ("data-quality", "Data ingest", f"{d['adults']:,} adults" if d.get("adults") else "no data", worst(by["data"]["status"]) if "data" in by else MISSING,
+         "15 NHANES survey files are cleaned, merged and versioned with DVC."),
+        ("data-quality", "Data quality", f"{v['checks'] - v['failed']}/{v['checks']} checks" if v else "no report", by.get("validation", {}).get("status", MISSING),
+         "Every table must pass Pandera validation before the train/test split exists."),
+        ("experiments", "Training", f"{len(models)} models" if models else "no runs", by.get("training", {}).get("status", MISSING),
+         "The validated split trains seven models with one shared preprocessing pipeline."),
+        ("performance", "Evaluation gates", f"ROC-AUC {fmt(q['values']['roc_auc'])}" if q else "no gate", by.get("quality", {}).get("status", MISSING),
+         "The best model must clear ROC-AUC ≥ 0.80 and recall ≥ 0.75; subgroup warnings are reported."),
+        ("registry", "Registry", f"Champion v{info['model_version']}" if info else "none", by.get("registry", {}).get("status", MISSING),
+         "Only a gate-passing model is registered; a reviewed decision moves the champion alias."),
+        ("drift", "Live API & drift", (f"{pct(full['share_drifted_features'])} drift" if full else "no drift report") + (" · API up" if live.get("status") == "healthy" else ""),
+         worst(by.get("deployment", {}).get("status", MISSING), by.get("monitoring", {}).get("status", MISSING)),
+         "The champion serves the live API; production inputs are checked for drift and may trigger retraining."),
+    ]
+    cells = "".join(
+        f'<a class="step {status}" href="#{page}" data-step="{i}" data-page-link="{page}" data-caption="{esc(caption)}">'
+        f'<span class="step-num">{i}</span><span class="step-text"><span class="step-name">{esc(name)}</span>'
+        f'<span class="step-value">{esc(value)}</span></span><span class="step-state" aria-label="{WORD[status]}">{"" if status == INFO else SYMBOL[status]}</span></a>'
+        for i, (page, name, value, status, caption) in enumerate(steps, 1))
+    return (f'<nav class="stepper" aria-label="End-to-end pipeline"><div class="steps">{cells}</div>'
+            f'<p class="step-caption" id="step-caption">{esc(steps[0][4])}</p></nav>')
+
+
+def kpi(label, value, note="", status="", info=""):
+    badge = f'<span class="dot-status {status}"></span>' if status else ""
+    return (f'<div class="kpi"><div class="kpi-label">{badge}{esc(label)}{tip(info) if info else ""}</div>'
+            f'<div class="kpi-value">{esc(value)}</div><div class="kpi-note">{esc(note)}</div></div>')
+
+
+def stage_card(s):
+    facts = "".join(f"<li>{esc(str(f))}</li>" for f in s["facts"] if f)
+    ev = "".join(f'<a href="{REPO_URL}/blob/main/{esc(p)}" target="_blank" rel="noopener">{esc(p)}</a>' for p in s["evidence"])
+    return (f'<article class="stage" id="{s["id"]}" data-status="{s["status"]}"><div class="stage-top">'
+            f'<span class="status-chip {s["status"]}">{SYMBOL[s["status"]]} {WORD[s["status"]]}</span>'
+            f'<span class="phase-chip">Phase {s["phase"]}</span></div><h4>{esc(s["name"])}</h4>'
+            f'<p class="stage-headline">{esc(s["headline"])}</p><ul>{facts}</ul><div class="evidence">{ev}</div></article>')
+
+
+def pipeline_flow(items):
+    """Compact stage stepper grouped by phase."""
+    out = ['<div class="flow" role="list">']
+    for phase, label in ((1, "Development"), (2, "Production"), (3, "Monitoring & governance")):
+        steps = "".join(f'<a role="listitem" class="flow-step {s["status"]}" href="#{s["id"]}" data-tip="{esc(s["name"])}: {WORD[s["status"]]}">'
+                        f'<span class="flow-dot">{SYMBOL[s["status"]]}</span><span class="flow-name">{esc(s["short"])}</span></a>'
+                        for s in items if s["phase"] == phase)
+        out.append(f'<div class="flow-phase"><div class="flow-phase-label">Phase {phase} · {label}</div><div class="flow-steps">{steps}</div></div>')
+    out.append("</div>")
+    return "".join(out)
+
+
+def page_overview(d, items):
+    counts = {k: sum(1 for s in items if s["status"] == k) for k in (PASS, WARN, FAIL, INFO, MISSING)}
+    q, v, info = d.get("quality"), d.get("validation"), d.get("model_info")
+    best = (d.get("models") or [None])[0]
+    sets = d.get("drift_sets", {})
+    full = sets.get("full_production")
+    runs = d.get("mlflow_runs")
+    training = d.get("training") or {}
+    status = FAIL if counts[FAIL] else (WARN if counts[WARN] else PASS)
+    kpis = "".join([
+        kpi("Pipeline status", "Failing" if counts[FAIL] else "Healthy", f"{counts[PASS]} pass · {counts[WARN]} to review · {counts[FAIL]} failing", status,
+            "Worst status across the 12 pipeline stages. Amber stages are warnings the pipeline reports on purpose."),
+        kpi("ROC-AUC", fmt(q["values"]["roc_auc"]) if q else "—", "champion, 1,108-person test set", PASS if q else MISSING,
+            "How well the model ranks at-risk people above others (0.5 = random, 1 = perfect). Gate: ≥ 0.80."),
+        kpi("Recall", fmt(q["values"]["recall"]) if q else "—", "share of at-risk adults caught", PASS if q else MISSING,
+            "Of all truly at-risk people in the test set, the share the model flags. Gate: ≥ 0.75."),
+        kpi("Data quality", f"{(v['checks'] - v['failed']) / v['checks']:.0%}" if v and v["checks"] else "—",
+            f"{v['checks'] - v['failed']} of {v['checks']} checks passed" if v else "not available", PASS if v and not v["failed"] else (FAIL if v else MISSING),
+            "Share of Pandera validation checks that passed on the training cycle."),
+        kpi("Data drift", pct(full["share_drifted_features"]) if full else "—", f"{len(full['drifted_features'])} of 21 inputs, 2021–23 data" if full else "not available",
+            WARN if full and full["dataset_drift"] else (PASS if full else MISSING),
+            "Share of the 21 model inputs whose distribution moved away from the training data. Dataset drift at ≥ 30%."),
+        kpi("Model version", f"v{info['model_version']}" if info else "—", "champion in the MLflow registry", PASS if info else MISSING,
+            "Version served by the live API. v3 exists as a reviewed challenger."),
+        kpi("Last training", nice_date(training.get("date"))[:11] if training else "—", "challenger v3 trained" if training else "not available", INFO if training else MISSING,
+            "Most recent model training run recorded in reports/retraining/training.json."),
+        kpi("Experiments", str(len(runs)) if runs else str(len(d.get("models") or [])), "MLflow runs" if runs else "models compared",
+            INFO if (runs or d.get("models")) else MISSING, "Runs in the model-comparison experiment on DagsHub MLflow."),
+    ])
+    attention = [s for s in items if s["status"] in (WARN, FAIL)]
+    attention_html = "".join(f'<a class="row-link" href="#{s["id"]}"><span class="status-chip {s["status"]}">{SYMBOL[s["status"]]} {WORD[s["status"]]}</span>'
+                             f'<span><strong>{esc(s["name"])}</strong><small>{esc(s["headline"])}</small></span></a>' for s in attention) \
+        or empty_state("Nothing needs review", "All stages passed.")
+    events = []
+    if info and info.get("export_date"):
+        events.append((info["export_date"], "Champion v2 exported for serving", "registry"))
+    if training.get("date"):
+        events.append((training["date"], "Challenger v3 trained on 2017–18 + 2021–23 data", "experiments"))
+    if full and full.get("date"):
+        events.append((full["date"], f"Drift check on 2021–23 data: {len(full['drifted_features'])} of 21 inputs drifted", "drift"))
+    if d.get("live_loop") and d["live_loop"].get("verified_at"):
+        events.append((d["live_loop"]["verified_at"], f"Live loop verified: {d['live_loop']['traffic']['200']:,} API predictions monitored", "drift"))
+    if d.get("quality") and d["quality"].get("date"):
+        events.append((d["quality"]["date"], "Quality gate passed with 1 warning", "performance"))
+    for run in (d.get("ci_runs") or [])[:3]:
+        state = (run["conclusion"] or run["status"] or "").replace("_", " ")
+        events.append((run["started"], f"{run['name']} #{run['number']}: {state} on {run['branch']}", "cicd"))
+    events.sort(key=lambda e: str(e[0]), reverse=True)
+    events_html = "".join(f'<li><time>{esc(nice_date(t))}</time><a href="#{page}">{esc(text)}</a></li>' for t, text, page in events[:8]) \
+        or "<li>" + empty_state("No dated events", "Evidence files carry no timestamps.") + "</li>"
+    quick = "".join(f'<a class="quick" href="#{pid}">{icon(ic)}<span>{esc(name)}</span></a>' for pid, name, ic in NAV[1:9])
+    return (f'<div class="kpi-grid">{kpis}</div>'
+            f'{card("Pipeline", pipeline_flow(items), "Select a stage to open its evidence.")}'
+            f'<div class="grid-2">{card("Needs review", attention_html, "Warnings and failures reported by the pipeline.")}'
+            f'{card("Recent activity", f"<ul class=timeline>{events_html}</ul>", "From evidence-file timestamps" + (" and GitHub Actions." if d.get("ci_runs") else "."))}</div>'
+            f'{card("Go to", f"<div class=quick-grid>{quick}</div>")}')
+
+
+def page_pipeline(d, items):
+    filt = ('<div class="toolbar" role="group" aria-label="Filter stages">'
+            + "".join(f'<button type="button" class="chip-btn{" on" if k == "all" else ""}" data-filter="{k}">{esc(label)}</button>'
+                      for k, label in (("all", "All stages"), (PASS, "Pass"), (WARN, "Needs review"), (INFO, "Info"), (FAIL, "Fail"))) + "</div>")
+    cards = "".join(stage_card(s) for s in items)
+    stages = d.get("dvc_stages") or []
+    if stages:
+        rows = "".join(f'<tr><td><code>{esc(s["name"])}</code></td><td>{esc(s["cycle"])}</td><td class="mono-cell">{esc(s["cmd"])}</td>'
+                       f'<td class="num">{s["deps"]}</td><td>{esc(", ".join(s["outs"]))}</td></tr>' for s in stages)
+        dvc = (f'<div class="table-wrap"><table><thead><tr><th>Stage</th><th>Cycle</th><th>Command</th><th class="num">Inputs</th><th>Outputs</th></tr></thead>'
+               f'<tbody>{rows}</tbody></table></div><p class="note">Stage run times are not recorded by DVC; <code>dvc repro</code> reruns only stages whose inputs changed, and CI fails if <code>dvc.lock</code> would change.</p>')
+    else:
+        dvc = empty_state("dvc.yaml not found", "Run from the repository root.")
+    return (f'{card("Pipeline flow", pipeline_flow(items), "Twelve stages from raw data to the governed release.")}'
+            f'{card("Stages", filt + f"<div class=stage-grid>{cards}</div>", "Every number is read from the evidence file linked on the stage.")}'
+            f'{card("DVC data pipeline", dvc, f"{len(stages)} stages defined in dvc.yaml.")}')
+
+
+def page_data_quality(d):
+    raw, v = d.get("validation_raw"), d.get("validation")
+    if not raw or not v:
+        return card("Data quality", empty_state("Validation report not available", "Run python -m src.data.validate --cycle 2017-2018."))
+    tables = raw.get("reports", [])
+    by_type = {}
+    for t in tables:
+        for c in t.get("checks", []):
+            key = re.sub(r"\[.*\]", "", c["check"])
+            by_type.setdefault(key, [0, 0])
+            by_type[key][0] += 1
+            by_type[key][1] += c["status"] != "passed"
+    v21 = d.get("validation_2021")
+    v21_checks = sum(int(t.get("n_checks", 0)) for t in (v21 or {}).get("reports", []))
+    v21_failed = sum(int(t.get("n_failed", 0)) for t in (v21 or {}).get("reports", []))
+    kpis = "".join([
+        kpi("Checks passed", f"{v['checks'] - v['failed']}/{v['checks']}", "2017–18 training cycle", PASS if not v["failed"] else FAIL),
+        kpi("Tables validated", str(len(tables)), "people, body, lifestyle, mental, merged", INFO),
+        kpi("Adults in training data", f"{d['adults']:,}" if d.get("adults") else "—", "after merge and checks", INFO),
+        kpi("2021–23 cycle", f"{v21_checks - v21_failed}/{v21_checks}" if v21 else "—", "production data checks", PASS if v21 and not v21_failed else (MISSING if not v21 else FAIL)),
+    ])
+    trows = "".join(f'<tr><td><strong>{esc(t["schema"])}</strong></td><td class="num">{t["rows"]:,}</td><td class="num">{t["columns"]}</td>'
+                    f'<td class="num">{t["n_checks"]}</td><td class="num">{t["n_failed"]}</td>'
+                    f'<td><span class="status-chip {PASS if t["passed"] else FAIL}">{SYMBOL[PASS if t["passed"] else FAIL]} {"Passed" if t["passed"] else "Failed"}</span></td></tr>'
+                    for t in tables)
+    table_html = (f'<div class="table-wrap"><table><thead><tr><th>Table</th><th class="num">Rows</th><th class="num">Columns</th>'
+                  f'<th class="num">Checks</th><th class="num">Failed</th><th>Status</th></tr></thead><tbody>{trows}</tbody></table></div>')
+    merged = next((t for t in tables if t["schema"] == "merged"), None)
+    missing_html = ""
+    if merged and merged.get("pct_missing"):
+        miss = sorted(((k, val / 100) for k, val in merged["pct_missing"].items() if val), key=lambda kv: -kv[1])
+        missing_html = hbar_chart([(k, [val]) for k, val in miss], [("Missing", lambda val: "s-warn" if val >= 0.3 else "s-navy")],
+                                  max_value=max(0.5, max(val for _, val in miss)), ticks=(0, 0.1, 0.2, 0.3, 0.4, 0.5), fmt="{:.0%}",
+                                  label_w=170, width=560, row_h=24) if miss else empty_state("No missing values", "Every column is complete.")
+    full = d.get("drift_sets", {}).get("full_production")
+    compare = ""
+    if full and full.get("missing_fractions"):
+        mf = sorted(full["missing_fractions"].items(), key=lambda kv: -max(kv[1]["reference"], kv[1]["current"]))
+        mf = [(k, val) for k, val in mf if val["reference"] or val["current"]][:12]
+        compare = hbar_chart([(k, [val["reference"], val["current"]]) for k, val in mf], [("Training 2017–18", "s-navy"), ("Production 2021–23", "s-indigo")],
+                             max_value=max(0.5, max(max(val.values()) for _, val in mf)), ticks=(0, 0.1, 0.2, 0.3, 0.4, 0.5), fmt="{:.0%}", label_w=180) \
+            + legend([("Training 2017–18", "s-navy"), ("Production 2021–23", "s-indigo")])
+    type_rows = sorted(by_type.items(), key=lambda kv: -kv[1][0])
+    type_chart = hbar_chart([(k.replace("_", " "), [n]) for k, (n, _) in type_rows], [("Checks", "s-indigo")],
+                            max_value=max(n for _, (n, _) in type_rows), ticks=(0,), fmt="{:.0f}", label_w=150, width=560, row_h=24)
+    col_stats = {}
+    for t in tables:
+        for c in t.get("checks", []):
+            entry = col_stats.setdefault(c["column"], {"tables": set(), "checks": 0, "failed": 0, "kinds": set()})
+            entry["tables"].add(t["schema"])
+            entry["checks"] += 1
+            entry["failed"] += c["status"] != "passed"
+            entry["kinds"].add(re.sub(r"\[.*\]", "", c["check"]).replace("_", " "))
+    merged_missing = (merged or {}).get("pct_missing", {})
+    crow = "".join(f'<tr data-search="{esc(col.lower())}"><td><code>{esc(col)}</code></td><td>{esc(", ".join(sorted(e["tables"])))}</td>'
+                   f'<td class="num">{e["checks"] - e["failed"]}/{e["checks"]}</td><td class="num">{merged_missing.get(col, 0):.1f}%</td>'
+                   f'<td>{esc(", ".join(sorted(e["kinds"])))}</td></tr>' for col, e in sorted(col_stats.items()))
+    search = (f'<label class="search">{icon("search", 16)}<input type="search" placeholder="Filter columns" data-filter-table="col-table" aria-label="Filter columns"></label>')
+    col_table = (f'{search}<div class="table-wrap"><table id="col-table"><thead><tr><th>Column</th><th>Tables</th><th class="num">Checks passed</th>'
+                 f'<th class="num">Missing (merged)</th><th>Check types</th></tr></thead><tbody>{crow}</tbody></table></div>')
+    return (f'<div class="kpi-grid kpi-4">{kpis}</div>'
+            f'{card("Validation by table", table_html, "Pandera schemas; any failure stops the DVC pipeline before the split.")}'
+            f'<div class="grid-2">{card("Missing values by column", missing_html, "Merged 2017–18 table; amber at 30% or more. The model imputes missing values.")}'
+            f'{card("Checks by type", type_chart, "Range, type, uniqueness (duplicates), survey-code and completeness checks.")}</div>'
+            f'{card("Missingness: training vs production", compare or empty_state("No comparison available", "Run the drift check on 2021–23 data."), "Share of missing values per input, 2017–18 training data against 2021–23 data.")}'
+            f'{card("Feature-level checks", col_table, f"{len(col_stats)} columns checked across all tables.")}')
+
+
+def gate_card(label, value, limit, lower_is_better=False, scale=1.0, note=""):
+    ok = value <= limit if lower_is_better else value >= limit
+    fill = min(100.0, 100 * value / scale)
+    mark = min(100.0, 100 * limit / scale)
+    rule = f"≤ {limit:.2f}" if lower_is_better else f"≥ {limit:.2f}"
+    return (f'<div class="gate {PASS if ok else FAIL}"><div class="gate-top"><span class="gate-label">{esc(label)}</span>'
+            f'<span class="status-chip {PASS if ok else FAIL}">{SYMBOL[PASS if ok else FAIL]} {"Gate passed" if ok else "Gate failed"}</span></div>'
+            f'<div class="gate-value mono">{value:.3f}</div><div class="gate-rule mono">required {esc(rule)}{(" · " + esc(note)) if note else ""}</div>'
+            f'<div class="bar-track" role="img" aria-label="{esc(label)} {value:.3f}, threshold {limit:.2f}">'
+            f'<span class="bar-fill" style="width:{fill:.1f}%"></span><span class="bar-mark" style="left:{mark:.1f}%" data-tip="Threshold {limit:.2f}"></span></div></div>')
+
+
+def page_performance(d):
+    q, models = d.get("quality"), d.get("models") or []
+    if not q and not models:
+        return card("Model performance", empty_state("No evaluation results", "Run src.models.compare_models and the quality gate."))
+    blocks = []
+    champ = next((m for m in models if m["model"] == "Logistic Regression"), None)
+    if q:
+        vals = q["values"]
+        young = next((g for g in q.get("subgroups", []) if g["field"] == "age" and g["group"] == "20-39"), None)
+        if young and young["recall"] < 0.60:
+            caught = round(young["recall"] * young["positives"])
+            blocks.append(f'<div class="alert" role="alert"><span class="alert-icon">!</span><div><strong>Attention: recall drops to '
+                          f'{young["recall"]:.0%} for ages 20–39</strong> — the model caught {caught} of {young["positives"]} at-risk young adults '
+                          f'(warning level 0.60). <a href="#subgroup-recall">See recall by group</a> · '
+                          f'<a href="{REPO_URL}/issues/25" target="_blank" rel="noopener">Issue #25</a></div></div>')
+        blocks.append('<div class="gates">' + gate_card("ROC-AUC", vals["roc_auc"], 0.80, note="ranking quality")
+                      + gate_card("Recall", vals["recall"], 0.75, note="at-risk people caught")
+                      + gate_card("Brier score", vals["brier_score"], 0.20, lower_is_better=True, scale=0.4, note="calibration, lower is better") + "</div>")
+        secondary = [("Precision", vals["precision"], "flagged people who are truly at risk"),
+                     ("F1-score", float(champ["f1"]) if champ else None, "balance of precision and recall"),
+                     ("Accuracy", float(champ["accuracy"]) if champ else None, "not used for selection; the Dummy model scores 0.739")]
+        blocks.append('<div class="secondary">' + "".join(
+            f'<div class="sec"><span class="sec-label">{esc(name)}{tip(hint)}</span><span class="sec-value mono">{fmt(value)}</span></div>'
+            for name, value, hint in secondary) + '<span class="sec-note">Secondary metrics — reported, not used to choose the model.</span></div>')
+        n, pos = vals["n"], vals["positives"]
+        tp = round(vals["recall"] * pos)
+        fp = round(tp / vals["precision"] - tp) if vals["precision"] else 0
+        fn, tn = pos - tp, n - pos - fp
+        share = lambda k: f"{k / n:.1%} of cohort"  # noqa: E731
+        cm = (f'<div class="cm"><div></div><div class="cm-h">Predicted not at risk</div><div class="cm-h">Predicted at risk</div>'
+              f'<div class="cm-h side">Actually not at risk<br><span class="mono">{n - pos:,}</span></div>'
+              f'<div class="cm-c neutral" data-tip="True negatives"><b class="mono">{tn:,}</b><span>Correctly cleared</span><small class="mono">{share(tn)}</small></div>'
+              f'<div class="cm-c warnc" data-tip="False positives"><b class="mono">{fp:,}</b><span>False alarms</span><small class="mono">{share(fp)}</small></div>'
+              f'<div class="cm-h side">Actually at risk<br><span class="mono">{pos:,}</span></div>'
+              f'<div class="cm-c crit" data-tip="False negatives"><b class="mono">{fn:,}</b><span>Missed</span><small class="mono">{share(fn)}</small></div>'
+              f'<div class="cm-c good" data-tip="True positives"><b class="mono">{tp:,}</b><span>Caught</span><small class="mono">{share(tp)}</small></div></div>'
+              f'<p class="note">Derived from the saved test-set counts ({n:,} people, {pos} at risk), recall and precision.</p>')
+        blocks.append('<div class="grid-2">' + card(
+            "Confusion matrix", cm, "Champion v2 at threshold 0.5.",
+            takeaway=f"It catches {tp} of {pos} at-risk people ({tp / pos:.1%}) and misses {fn}, at the cost of {fp} false alarms — a trade-off we accept for an awareness tool.")
+            + card("Class balance", '<div class="center">' + donut([("At risk", pos, "s-crit"), ("Not at risk", n - pos, "s-slate")], f"{pos / n:.1%}", "at risk")
+                   + legend([("At risk", "s-crit"), ("Not at risk", "s-slate")]) + "</div>", "Test cohort.",
+                   takeaway=f"Only {pos / n:.1%} of the cohort is at risk, so a model that says 'no one' would still score {(n - pos) / n:.1%} accuracy.") + "</div>")
+    if models:
+        best = models[0]
+        chart = hbar_chart([((m["model"].replace(" Classifier", "") + ("  ★" if m is champ else "")),
+                             [float(m["roc_auc"]), float(m["recall"]), float(m["precision"]), float(m["f1"])]) for m in models],
+                           [("ROC-AUC", "s-teal"), ("Recall", "s-slate"), ("Precision", "s-slate2"), ("F1", "s-slate3")], row_h=46, label_w=180)
+        rows = "".join(f'<tr class="{"champion-row" if m is champ else ""}"><td>{esc(m["model"])}'
+                       + (' <span class="badge-champ">Champion v2</span>' if m is champ else "") + "</td>"
+                       + "".join(f'<td class="num" data-v="{float(m[k]):.4f}">{fmt(m[k])}</td>' for k in ("roc_auc", "recall", "precision", "f1", "accuracy"))
+                       + "</tr>" for m in models)
+        table = (f'<div class="table-wrap"><table class="sortable"><thead><tr><th>Model</th><th class="num" data-sort>ROC-AUC</th><th class="num" data-sort>Recall</th>'
+                 f'<th class="num" data-sort>Precision</th><th class="num" data-sort>F1</th><th class="num" data-sort>Accuracy</th></tr></thead><tbody>{rows}</tbody></table></div>')
+        toggle = ('<div class="seg view-toggle" role="tablist" aria-label="Comparison view">'
+                  '<button type="button" class="on" data-view="chart" role="tab" aria-selected="true">Chart</button>'
+                  '<button type="button" data-view="table" role="tab" aria-selected="false">Table</button></div>')
+        runner = next((m for m in models[1:] if m["model"] != "Dummy Classifier"), None)
+        blocks.append(card("Model comparison", toggle + f'<div class="view" data-view-panel="chart">{chart}'
+                           + legend([("ROC-AUC", "s-teal"), ("Recall", "s-slate"), ("Precision", "s-slate2"), ("F1", "s-slate3")]) + "</div>"
+                           + f'<div class="view" data-view-panel="table" hidden>{table}<p class="note">Select a column header to sort.</p></div>',
+                           "Seven models on the same 1,108-person test set and preprocessing.",
+                           takeaway=(f"{best['model']} leads on ROC-AUC ({fmt(best['roc_auc'])}) and recall ({fmt(champ['recall'])}); "
+                                     f"{runner['model']} ranks nearly as well but catches far fewer at-risk people (recall {fmt(runner['recall'])}).") if champ and runner else ""))
+    if q and q.get("subgroups"):
+        names = {"sex=1": "Men", "sex=2": "Women"}
+        rows = [(names.get(f'{g["field"]}={g["group"]}', f'Age {g["group"]}' + ("+" if g["group"] == "80" else "")), [g["recall"]]) for g in q["subgroups"]]
+        sub = hbar_chart(rows, [("Recall", lambda val: "s-crit" if val < 0.6 else "s-teal")], threshold=0.6, threshold_label="0.60 warning", label_w=120)
+        low = [r for r in rows if r[1][0] < 0.6]
+        blocks.append(card("Recall by group", sub, "Champion on the 2017–18 test set.", anchor="subgroup-recall",
+                           info="Fairness check in the quality gate: recall for each sex and age group should be at least 0.60.",
+                           takeaway=(f"Recall holds for men, women and older adults, but falls to {low[0][1][0]:.2f} for {low[0][0].lower()} — tracked as issue #25."
+                                     if low else "Every group stays above the 0.60 warning level.")))
+    imgs = ""
+    if d.get("roc_png") and q:
+        imgs += card("ROC curve", f'<figure><img src="{d["roc_png"]}" alt="ROC curve of the champion model"></figure>', "reports/figures/ml_roc_curve.png",
+                     takeaway=f"An at-risk person is ranked above a healthy one {q['values']['roc_auc']:.0%} of the time (ROC-AUC {fmt(q['values']['roc_auc'])}).")
+    if d.get("calibration_png") and q:
+        imgs += card("Calibration", f'<figure><img src="{d["calibration_png"]}" alt="Calibration curve"></figure>', "reports/figures/calibration.png",
+                     takeaway=f"Predicted risks run slightly high at the top end, but the Brier score of {fmt(q['values']['brier_score'])} is within the 0.20 limit.")
+    if imgs:
+        blocks.append(f'<div class="grid-2">{imgs}</div>')
+    return "".join(blocks)
+
+
+def page_drift(d):
+    sets, batches = d.get("drift_sets", {}), d.get("batches") or []
+    if not sets and not batches:
+        return card("Drift monitoring", empty_state("No drift reports", "Run python -m scripts.monitor_batch on a production batch."))
+    out = []
+    full, shifted, control = sets.get("full_production"), sets.get("batch_shifted"), sets.get("negative_control")
+    fired = [b for b in batches if b.get("retrain_needed")]
+    out.append('<div class="kpi-grid kpi-4">' + "".join([
+        kpi("Dataset drift (2021–23)", pct(full["share_drifted_features"]) if full else "—", f"{len(full['drifted_features'])} of 21 inputs" if full else "not available",
+            WARN if full and full["dataset_drift"] else PASS, "Share of inputs whose distance from the training data is at least 0.10."),
+        kpi("Prediction drift", ("yes" if full["prediction_drift"] else "no") if full else "—", "probability distribution, 2021–23", PASS if full and not full["prediction_drift"] else WARN),
+        kpi("Induced drift detected", pct(shifted["share_drifted_features"]) if shifted else "—", "synthetic stress batch", WARN if shifted else MISSING,
+            "A deliberately shifted batch (older, higher BMI and blood pressure) used to prove detection works."),
+        kpi("Retraining requests", f"{len(fired)} of {len(batches)}" if batches else "—", "checks that fired the trigger", WARN if fired else PASS),
+    ]) + "</div>")
+    ordered = [n for n in ("batch_01", "batch_02", "batch_03", "batch_04", "batch_05", "batch_06") if n in {b["batch"] for b in batches}]
+    bmap = {b["batch"]: b for b in batches}
+    if ordered:
+        labels = [DATASET_NAMES[n].replace("Batch ", "B") for n in ordered]
+        trend = line_chart(labels, [("Inputs drifted", "s-warn", [bmap[n]["drifted"] / 21 for n in ordered]),
+                                    ("ROC-AUC", "s-navy", [bmap[n]["roc_auc"] for n in ordered]),
+                                    ("Recall", "s-indigo", [bmap[n]["recall"] for n in ordered])],
+                           threshold=0.30, threshold_label="30% drift rule")
+        out.append(card("Production batches over time", trend + legend([("Inputs drifted", "s-warn"), ("ROC-AUC", "s-navy"), ("Recall", "s-indigo")]),
+                        "Six consecutive 2021–23 batches.",
+                        takeaway="Every production batch crosses the 30% drift rule, yet ROC-AUC stays above 0.80 — the population shifted more than the model's ranking did."))
+    cols = [n for n in ("batch_01", "batch_02", "batch_03", "batch_04", "batch_05", "batch_06", "full_production", "batch_shifted", "negative_control", "live_loop") if n in sets]
+    if cols:
+        features = list(next(iter(sets.values()))["distances"].keys())
+        order = sorted(features, key=lambda f: -(sets.get("full_production") or sets[cols[0]])["distances"].get(f, 0))
+        matrix = [[sets[c]["distances"].get(f) for c in cols] for f in order]
+        out.append(card("Feature drift heatmap", heatmap([f.replace("_", " ") for f in order], [DATASET_NAMES[c] for c in cols], matrix)
+                        + legend([("Below 0.10", "s-cool"), ("0.10 or more: drifted", "s-hot")]),
+                        "Drift distance per input and dataset (Wasserstein for numbers, Jensen–Shannon for categories).",
+                        takeaway="Lifestyle, income and blood-pressure inputs drift in every real batch; the induced batch lights up age, BMI and the prediction itself.",
+                        info="Distance between the training distribution and each dataset. An input counts as drifted at 0.10 or more."))
+    if full:
+        dist = sorted(((f, val) for f, val in full["distances"].items() if f != "prediction"), key=lambda kv: -kv[1])
+        bars = hbar_chart([(f.replace("_", " "), [val]) for f, val in dist], [("Distance", lambda val: "s-warn" if val >= 0.1 else "s-navy")],
+                          max_value=0.4, ticks=(0, 0.1, 0.2, 0.3, 0.4), threshold=0.1, threshold_label="0.10 threshold", label_w=170, row_h=26)
+        top3 = ", ".join(f.replace("_", " ") for f, _ in dist[:3])
+        out.append(card("Input distances, all 2021–23 data", bars, f"{full['reference_rows']:,} training rows against {full['current_rows']:,} production rows.",
+                        takeaway=f"{len(full['drifted_features'])} of 21 inputs cross the 0.10 threshold; the largest shifts are {top3}."))
+    perf = d.get("full_performance")
+    q = d.get("quality")
+    if perf and q:
+        deg = hbar_chart([("ROC-AUC", [q["values"]["roc_auc"], perf["roc_auc"]]), ("Recall", [q["values"]["recall"], perf["recall"]]),
+                          ("Precision", [q["values"]["precision"], perf["precision"]]), ("Brier score", [q["values"]["brier_score"], perf["brier"]])],
+                         [("2017–18 test", "s-navy"), ("2021–23 data", "s-indigo")], row_h=44, label_w=120)
+        out.append(card("Degradation check", deg + legend([("2017–18 test set", "s-navy"), ("2021–23 production data", "s-indigo")]),
+                        "Unchanged champion v2 on newer labelled data.",
+                        takeaway=f"On newer data ROC-AUC falls from {fmt(q['values']['roc_auc'])} to {fmt(perf['roc_auc'])} and recall from {fmt(q['values']['recall'])} to {fmt(perf['recall'])} — degraded but still above the 0.80 floor."))
+    alerts = ""
+    sens = {b["batch"]: b for b in (d.get("sensitivity") or {}).get("batches", [])}
+    for b in batches:
+        scen = sens.get(b["batch"], {}).get("scenarios", {})
+        cut = lambda k: (f'<span class="tag {"yes" if scen[k]["retrain_needed"] else "no"}">{"retrain" if scen[k]["retrain_needed"] else "no"}</span>' if k in scen else "—")  # noqa: E731
+        alerts += (f'<tr><td><span class="status-chip {WARN if b["retrain_needed"] else PASS}">{SYMBOL[WARN if b["retrain_needed"] else PASS]}</span> '
+                   f'{esc(DATASET_NAMES.get(b["batch"], b["batch"]))}</td><td class="num">{b["n"]:,}</td><td class="num">{b["drifted"]}/21</td>'
+                   f'<td>{"yes" if b["prediction_drift"] else "no"}</td><td class="num">{fmt(b["roc_auc"])}</td><td class="num">{fmt(b["recall"])}</td>'
+                   f'<td>{esc(", ".join(b["reasons"]) or "—")}</td><td>{cut("0.40")}</td><td>{cut("0.50")}</td></tr>')
+    if alerts:
+        out.append(card("Alerts and retraining decisions", f'<div class="table-wrap"><table><thead><tr><th>Dataset</th><th class="num">Rows</th><th class="num">Drifted</th>'
+                                                          f'<th>Prediction drift</th><th class="num">ROC-AUC</th><th class="num">Recall</th><th>Reasons (30% rule)</th>'
+                                                          f'<th>At 40%</th><th>At 50%</th></tr></thead><tbody>{alerts}</tbody></table></div>',
+                        "Trigger: drift ≥ 30%, recall < 0.777 or ROC-AUC < 0.80. The 40% and 50% columns are the team's sensitivity review."))
+    demo = d.get("drift_demo")
+    if demo:
+        rows = "".join(f'<tr><td>{esc(r["scenario"].replace("_", " ").capitalize())}</td><td class="num">{r["drifted_features"]}/21</td>'
+                       f'<td>{"yes" if r["prediction_drift"] else "no"}</td><td><span class="tag {"yes" if r["retrain_needed"] else "no"}">{"retrain" if r["retrain_needed"] else "no"}</span></td>'
+                       f'<td>{esc(r["monitored_input"])}</td></tr>' for r in demo)
+        out.append(card("Latest induced-drift demo", f'<div class="table-wrap"><table><thead><tr><th>Scenario</th><th class="num">Inputs drifted</th><th>Prediction drift</th>'
+                                                     f'<th>Trigger</th><th>Checked on</th></tr></thead><tbody>{rows}</tbody></table></div>', "From python -m scripts.drift_demo."))
+    if d.get("grafana_snapshot"):
+        out.append(card("Live service metrics (Grafana)", f'<figure><img src="{d["grafana_snapshot"]}" alt="Grafana dashboard with simulated production traffic" loading="lazy"></figure>',
+                        "Prometheus metrics from the Docker Compose stack; open http://localhost:3000 while it runs."))
+    return "".join(out)
+
+
+def page_experiments(d):
+    runs, models, training = d.get("mlflow_runs"), d.get("models") or [], d.get("training")
+    out = []
+    if runs:
+        param_keys = []
+        for r in runs:
+            for k in r["params"]:
+                if k not in param_keys and len(param_keys) < 4 and k not in ("model", "model_name"):
+                    param_keys.append(k)
+        head = "".join(f"<th>{esc(k.replace('_', ' '))}</th>" for k in param_keys)
+        rows = "".join(f'<tr data-search="{esc(r["name"].lower())}"><td><strong>{esc(r["name"])}</strong><br><code>{esc(r["run_id"][:8])}</code></td>'
+                       f'<td class="num">{fmt(r["metrics"].get("roc_auc"))}</td><td class="num">{fmt(r["metrics"].get("recall"))}</td>'
+                       f'<td class="num">{fmt(r["metrics"].get("train_roc_auc"))}</td><td class="num">{duration(r["seconds"])}</td>'
+                       + "".join(f"<td>{esc(str(r['params'].get(k, '—'))[:24])}</td>" for k in param_keys) + "</tr>" for r in runs)
+        search = f'<label class="search">{icon("search", 16)}<input type="search" placeholder="Filter runs" data-filter-table="run-table" aria-label="Filter runs"></label>'
+        out.append(card("MLflow runs", f'{search}<div class="table-wrap"><table id="run-table"><thead><tr><th>Run</th><th class="num">Test ROC-AUC</th><th class="num">Test recall</th>'
+                                        f'<th class="num">Train ROC-AUC</th><th class="num">Duration</th>{head}</tr></thead><tbody>{rows}</tbody></table></div>',
+                        "Experiment cardiometabolic-model-comparison on DagsHub (read live). The gap between train and test ROC-AUC shows overfitting."))
+        gap = hbar_chart([(r["name"], [r["metrics"].get("train_roc_auc"), r["metrics"].get("roc_auc")]) for r in runs if r["metrics"].get("roc_auc") is not None],
+                         [("Train ROC-AUC", "s-grey"), ("Test ROC-AUC", "s-navy")], row_h=40, label_w=170)
+        out.append(card("Train vs test ROC-AUC", gap + legend([("Train", "s-grey"), ("Test", "s-navy")]), "Large gaps (trees, XGBoost) mean the model memorised the training data."))
+    else:
+        out.append(card("MLflow runs", empty_state("Runs not loaded", "Build with --registry to read the MLflow experiment from DagsHub.")))
+        if models:
+            rows = "".join(f'<tr><td>{esc(m["model"])}</td><td class="num">{fmt(m["roc_auc"])}</td><td class="num">{fmt(m["recall"])}</td></tr>' for m in models)
+            out.append(card("Saved comparison", f'<div class="table-wrap"><table><thead><tr><th>Model</th><th class="num">ROC-AUC</th><th class="num">Recall</th></tr></thead><tbody>{rows}</tbody></table></div>',
+                            "From reports/model_comparison.csv."))
+    if training:
+        m = training.get("metrics", {})
+        rows = "".join(f'<tr><td>{esc(k)}</td><td class="num">{fmt(val.get("roc_auc"))}</td><td class="num">{fmt(val.get("recall"))}</td>'
+                       f'<td class="num">{fmt(val.get("precision"))}</td><td class="num">{fmt(val.get("brier"))}</td></tr>' for k, val in m.items() if isinstance(val, dict))
+        facts = (f'<dl class="facts"><div><dt>Trained</dt><dd>{esc(nice_date(training.get("date")))}</dd></div>'
+                 f'<div><dt>Training rows</dt><dd>{training.get("training_rows", 0):,} ({training.get("training_rows_2021", 0):,} from 2021–23)</dd></div>'
+                 f'<div><dt>Held-out 2021–23 rows</dt><dd>{training.get("test_rows_2021", 0):,}</dd></div><div><dt>Seed</dt><dd>{training.get("seed")}</dd></div>'
+                 f'<div><dt>MLflow run</dt><dd><code>{esc(str(training.get("source_run_id", ""))[:8])}</code></dd></div></dl>')
+        out.append(card("Retraining run (challenger v3)", facts + f'<div class="table-wrap"><table><thead><tr><th>Holdout</th><th class="num">ROC-AUC</th><th class="num">Recall</th>'
+                                                                  f'<th class="num">Precision</th><th class="num">Brier</th></tr></thead><tbody>{rows}</tbody></table></div>',
+                        "Triggered by drift; same pipeline settings as the champion."))
+    return "".join(out)
+
+
+def page_registry(d):
+    reg, info, promo, comp = d.get("registry"), d.get("model_info"), d.get("promotion"), d.get("comparison")
+    out = []
+    if reg:
+        cards = "".join(f'<div class="version{" champion" if "champion" in r["aliases"] else ""}"><div class="version-top"><strong>v{esc(r["version"])}</strong>'
+                        + "".join(f'<span class="alias">{esc(a)}</span>' for a in r["aliases"]) + f'</div><span>run <code>{esc(r["run_id"][:8])}</code></span><span>{esc(r["status"].lower())}</span></div>'
+                        for r in reg)
+        note = "Read live from the MLflow Model Registry on DagsHub."
+    elif info:
+        cards = f'<div class="version champion"><div class="version-top"><strong>v{esc(info["model_version"])}</strong><span class="alias">champion</span></div><span>run <code>{esc(str(info.get("source_run_id", ""))[:8])}</code></span></div>'
+        if promo and promo.get("registration"):
+            r = promo["registration"]
+            cards += f'<div class="version"><div class="version-top"><strong>v{esc(str(r["version"]))}</strong><span class="alias">{esc(r["alias"])}</span></div><span>run <code>{esc(str(r["source_run_id"])[:8])}</code></span></div>'
+        note = "From saved metadata; build with --registry to read the registry live."
+    else:
+        return card("Model registry", empty_state("No registry information", "models/model_info.json was not found."))
+    out.append(card(f"{MODEL_NAME}", f'<div class="versions">{cards}</div>', note + " The champion alias moves only after a reviewed team decision."))
+    if comp:
+        rows = ""
+        for holdout in ("2017-2018", "2021-2023"):
+            ch, cl = comp["champion"].get(holdout, {}), comp["challenger"].get(holdout, {})
+            rows += (f'<tr><td>{esc(holdout.replace("-", "–"))}</td><td class="num">{ch.get("n", 0):,}</td><td class="num">{fmt(ch.get("roc_auc"))}</td><td class="num">{fmt(cl.get("roc_auc"))}</td>'
+                     f'<td class="num">{fmt(ch.get("recall"))}</td><td class="num">{fmt(cl.get("recall"))}</td><td class="num">{fmt(ch.get("brier"))}</td><td class="num">{fmt(cl.get("brier"))}</td></tr>')
+        out.append(card("Champion v2 vs challenger v3", f'<div class="table-wrap"><table><thead><tr><th>Holdout</th><th class="num">People</th><th class="num">ROC-AUC v2</th><th class="num">ROC-AUC v3</th>'
+                                                        f'<th class="num">Recall v2</th><th class="num">Recall v3</th><th class="num">Brier v2</th><th class="num">Brier v3</th></tr></thead><tbody>{rows}</tbody></table></div>',
+                        "Both models on the same held-out people."))
+    if promo:
+        r = promo.get("rule", {})
+        vals = promo.get("values", {})
+        checks = [("All hard quality-gate checks pass", vals.get("hard_quality_checks_passed")),
+                  ("Recall on 2021–23 does not decrease", (vals.get("challenger_new_recall") or 0) >= (vals.get("champion_new_recall") or 1)),
+                  (f"ROC-AUC on 2021–23 ≥ champion − {r.get('new_auc_tolerance', 0.01)}", (vals.get("challenger_new_auc") or 0) >= (vals.get("champion_new_auc") or 1) - r.get("new_auc_tolerance", 0.01)),
+                  (f"ROC-AUC on 2017–18 ≥ {r.get('old_auc_floor', 0.8)}", (vals.get("challenger_old_auc") or 0) >= r.get("old_auc_floor", 0.8))]
+        items = "".join(f'<li><span class="status-chip {PASS if ok else FAIL}">{SYMBOL[PASS if ok else FAIL]}</span>{esc(text)}</li>' for text, ok in checks)
+        decision = (f'<div class="decision"><strong>Team decision: keep v2 as champion</strong><span>{esc(d["approval"])}</span></div>' if d.get("approval")
+                    else '<div class="decision pending"><strong>Release decision pending</strong></div>')
+        out.append(card("Promotion review", f'<ul class="checklist">{items}</ul>{decision}',
+                        "The rule makes v3 eligible; people decide. v3 loses about 2 points of recall on the original population."))
+    return "".join(out)
+
+
+def page_cicd(d):
+    runs = d.get("ci_runs")
+    jobs = ('<ul class="jobs"><li><strong>Offline tests</strong><span>tests that need no data or secrets</span></li>'
+            '<li><strong>Data checks and tests</strong><span>required · DVC pull and rebuild, pytest, quality gate, drift + trigger check, this dashboard</span></li>'
+            '<li><strong>Docker image builds and starts</strong><span>required · build, smoke test, non-root and read-only checks</span></li>'
+            '<li><strong>CD</strong><span>after CI on main · GHCR image per commit, Render deploy, live commit verified</span></li></ul>')
+    out = [card("Workflows", jobs, ".github/workflows/ci.yml and cd.yml.")]
+    if runs:
+        ok = sum(1 for r in runs if r["conclusion"] == "success")
+        rows = "".join(f'<tr><td><span class="status-chip {PASS if r["conclusion"] == "success" else (WARN if r["conclusion"] in (None, "cancelled", "skipped") else FAIL)}">'
+                       f'{esc((r["conclusion"] or r["status"] or "").replace("_", " "))}</span></td><td><strong>{esc(r["name"])}</strong> #{r["number"]}<br><small>{esc((r["title"] or "")[:70])}</small></td>'
+                       f'<td>{esc(r["branch"])}</td><td>{esc(r["event"])}</td><td><code>{esc(r["sha"])}</code></td><td>{esc(nice_date(r["started"]))}</td>'
+                       f'<td class="num">{duration(r["seconds"])}</td><td><a href="{esc(r["url"])}" target="_blank" rel="noopener" aria-label="Open run">{icon("external", 15)}</a></td></tr>'
+                       for r in runs)
+        out.insert(0, '<div class="kpi-grid kpi-4">' + "".join([
+            kpi("Recent runs", str(len(runs)), "latest GitHub Actions runs", INFO),
+            kpi("Succeeded", f"{ok}/{len(runs)}", "of the recent runs", PASS if ok == len(runs) else WARN),
+            kpi("Latest run", (runs[0]["conclusion"] or runs[0]["status"] or "").replace("_", " "), f"{runs[0]['name']} on {runs[0]['branch']}",
+                PASS if runs[0]["conclusion"] == "success" else WARN),
+            kpi("Median duration", duration(sorted(r["seconds"] for r in runs if r["seconds"])[len([r for r in runs if r["seconds"]]) // 2]) if any(r["seconds"] for r in runs) else "—", "per run", INFO),
+        ]) + "</div>")
+        out.append(card("Execution history", f'<div class="table-wrap"><table><thead><tr><th>Result</th><th>Workflow</th><th>Branch</th><th>Event</th><th>Commit</th><th>Started</th>'
+                                              f'<th class="num">Duration</th><th></th></tr></thead><tbody>{rows}</tbody></table></div>', "Read from the public GitHub Actions API at build time."))
+    else:
+        out.append(card("Execution history", empty_state("Runs not loaded", "Build with --live to read recent GitHub Actions runs, or open them on GitHub.")
+                        + f'<p class="note"><a href="{REPO_URL}/actions" target="_blank" rel="noopener">Open GitHub Actions</a></p>'))
+    live = d.get("live")
+    if live:
+        h, i = live.get("health") or {}, live.get("info") or {}
+        body = (f'<dl class="facts"><div><dt>Endpoint</dt><dd><a href="{esc(live["url"])}/docs" target="_blank" rel="noopener">{esc(live["url"])}</a></dd></div>'
+                f'<div><dt>Health</dt><dd>{esc(h.get("status", "unreachable"))}</dd></div><div><dt>Model version</dt><dd>{esc(str(h.get("model_version", "—")))}</dd></div>'
+                f'<div><dt>Deployed commit</dt><dd><code>{esc(str(i.get("service_git_commit", "—"))[:7])}</code></dd></div></dl>')
+        out.append(card("Live deployment", body, "Checked when this page was built."))
+    return "".join(out)
+
+
+def page_reports(d):
+    groups = [("Data", ["reports/validation_2017-2018.json", "reports/validation_2021-2023.json", "dvc.yaml", "docs/data-cleaning-decisions.md"]),
+              ("Model", ["reports/model_comparison.csv", "reports/model_quality.json", "models/model_info.json", "docs/model_card.md"]),
+              ("Monitoring", ["reports/drift/batch_results.json", "reports/drift/full_production/performance.json", "reports/drift/live_loop/verification.json",
+                              "reports/retraining/trigger_sensitivity.json", "docs/monitoring-runbook.md"]),
+              ("Governance", ["reports/retraining/comparison.json", "reports/retraining/promotion_decision.json", "reports/retraining/fairness.json",
+                              "docs/governance.md", "docs/phase3-deliverables.md"])]
+    out = []
+    for title, paths in groups:
+        items = "".join(f'<li><a href="{REPO_URL}/blob/main/{esc(p)}" target="_blank" rel="noopener">{icon("reports", 16)}<span>{esc(p)}</span>{icon("external", 14)}</a></li>' for p in paths)
+        out.append(card(title, f'<ul class="filelist">{items}</ul>'))
+    local = [("reports/drift/demo/baseline/baseline_drift.html", "Drift demo — baseline"), ("reports/drift/demo/induced_drift/induced_drift_drift.html", "Drift demo — induced drift")]
+    local_items = "".join(f'<li><a href="../{p.split("reports/", 1)[1]}">{icon("reports", 16)}<span>{esc(label)}</span></a></li>' for p, label in local if (ROOT / p).exists())
+    out.append(card("Evidently reports on this machine", f'<ul class="filelist">{local_items}</ul>' if local_items
+                    else empty_state("No local Evidently reports", "Run python -m scripts.drift_demo --offline to create them.")))
+    return f'<div class="grid-2">{"".join(out)}</div>'
+
+
+PLAYGROUND_FIELDS = [  # (name, label, kind, options/range, key field)
+    ("age", "Age (years)", "number", (20, 80, 1), True), ("sex", "Sex", "select", [(1, "Male"), (2, "Female")], True),
+    ("sbp", "Systolic BP (mmHg)", "number", (60, 260, 1), True), ("dbp", "Diastolic BP (mmHg)", "number", (20, 150, 1), True),
+    ("bmi", "BMI (kg/m²)", "number", (12, 80, 0.1), True), ("hdl", "HDL cholesterol (mg/dL)", "number", (10, 200, 1), True),
+    ("total_chol", "Total cholesterol (mg/dL)", "number", (50, 600, 1), True),
+    ("exercise_min_week", "Exercise (min/week)", "number", (0, 3000, 10), True),
+    ("income_ratio", "Income-to-poverty ratio", "number", (0, 5, 0.1), True), ("phq9_score", "PHQ-9 score", "number", (0, 27, 1), True),
+    ("smoking_status", "Smoking", "select", [("never", "Never"), ("former", "Former"), ("current", "Current")], True),
+    ("told_high_bp", "Told high BP", "select", [(0.0, "No"), (1.0, "Yes")], True),
+    ("waist_cm", "Waist (cm)", "number", (30, 200, 1), False), ("pulse", "Pulse (bpm)", "number", (30, 200, 1), False),
+    ("height_cm", "Height (cm)", "number", (50, 230, 0.1), False), ("weight_kg", "Weight (kg)", "number", (2, 300, 0.1), False),
+    ("education", "Education", "select", [(1.0, "< 9th grade"), (2.0, "9–11th grade"), (3.0, "High school / GED"), (4.0, "Some college"), (5.0, "College graduate")], False),
+    ("alcohol_drinks_week", "Alcohol (drinks/week)", "number", (0, 110, 1), False),
+    ("sedentary_min_day", "Sedentary (min/day)", "number", (0, 1440, 10), False), ("sleep_hours", "Sleep (hours)", "number", (2, 14, 0.5), False),
+    ("phq9_category", "PHQ-9 category", "select", [(v, v.capitalize()) for v in ("minimal", "mild", "moderate", "moderately severe", "severe")], False),
+]
+PLAYGROUND_PRESETS = {
+    "low": {"label": "Low-risk adult", "note": "34-year-old woman, active, healthy weight and blood pressure.",
+            "values": dict(age=34, sex=2, education=5.0, income_ratio=4.2, bmi=22.4, waist_cm=78, sbp=112, dbp=70, pulse=64, told_high_bp=0.0,
+                           total_chol=172, hdl=68, smoking_status="never", alcohol_drinks_week=2, exercise_min_week=300, sedentary_min_day=360,
+                           sleep_hours=7.5, phq9_score=2, phq9_category="minimal")},
+    "high": {"label": "High-risk senior", "note": "68-year-old man, obese, treated high blood pressure, low HDL, inactive.",
+             "values": dict(age=68, sex=1, education=3.0, income_ratio=1.4, bmi=33.8, waist_cm=118, sbp=152, dbp=88, pulse=78, told_high_bp=1.0,
+                            total_chol=228, hdl=36, smoking_status="former", alcohol_drinks_week=6, exercise_min_week=30, sedentary_min_day=600,
+                            sleep_hours=6, phq9_score=6, phq9_category="mild")},
+    "young": {"label": "Age 20–39 edge case (Issue #25)",
+              "note": "29-year-old man with obesity, low HDL, raised blood pressure and smoking. The model still scores him low: age dominates, "
+                      "which is why recall for ages 20–39 is 0.12.",
+              "values": dict(age=29, sex=1, education=4.0, income_ratio=2.1, bmi=31.5, waist_cm=104, sbp=132, dbp=84, pulse=80, told_high_bp=0.0,
+                             total_chol=214, hdl=37, smoking_status="current", alcohol_drinks_week=8, exercise_min_week=60, sedentary_min_day=540,
+                             sleep_hours=6, phq9_score=5, phq9_category="mild")},
+}
+
+
+def playground_field(name, label, kind, spec):
+    if kind == "select":
+        opts = '<option value="">— not given —</option>' if name not in ("sex",) else ""
+        opts += "".join(f'<option value="{esc(str(v))}">{esc(t)}</option>' for v, t in spec)
+        control = f'<select id="pg-{name}" name="{name}" data-kind="{"text" if isinstance(spec[0][0], str) else "number"}"{" required" if name == "sex" else ""}>{opts}</select>'
+    else:
+        lo, hi, step = spec
+        control = (f'<input id="pg-{name}" name="{name}" type="number" inputmode="decimal" min="{lo}" max="{hi}" step="{step}" '
+                   f'placeholder="{lo}–{hi}" data-kind="number"{" required" if name == "age" else ""}>')
+    return f'<label class="field" for="pg-{name}"><span>{esc(label)}</span>{control}</label>'
+
+
+def page_playground(d):
+    key = "".join(playground_field(n, lab, k, sp) for n, lab, k, sp, main in PLAYGROUND_FIELDS if main)
+    more = "".join(playground_field(n, lab, k, sp) for n, lab, k, sp, main in PLAYGROUND_FIELDS if not main)
+    n_more = sum(1 for f in PLAYGROUND_FIELDS if not f[4])
+    presets = "".join(f'<button type="button" class="preset" data-preset="{k}"><strong>{esc(p["label"])}</strong>'
+                      f'<small>{esc(p["note"].split(".")[0])}</small></button>' for k, p in PLAYGROUND_PRESETS.items())
+    sim = d.get("simulator")
+    base_opts = "".join(f'<option value="{esc(u)}"></option>' for u in dict.fromkeys([LINKS["api"], LINKS["api_local"]]))
+    request = card("Request", f"""<div class="presets" role="group" aria-label="Demo presets">{presets}</div>
+<p class="preset-note" id="pg-preset-note">Pick a preset or type a profile. Empty fields are sent as missing and filled by the model's own imputer, as in production.</p>
+<form id="pg-form" novalidate>
+<label class="field wide" for="pg-base"><span>API base URL</span><input id="pg-base" type="url" value="{esc(LINKS['api'])}" list="pg-bases" spellcheck="false" class="mono"></label>
+<datalist id="pg-bases">{base_opts}</datalist>
+<div class="fields">{key}</div>
+<details class="more"><summary>More inputs ({n_more})</summary><div class="fields">{more}</div></details>
+<div class="pg-actions"><button class="btn primary" id="pg-run" type="submit">{icon('play', 16)}<span>Run live prediction</span></button>
+<button class="btn" id="pg-clear" type="button">Clear</button></div>
+</form>""", "POST /predict with the 21-feature contract (age and sex required).",
+                   takeaway="Score any patient profile against the champion model the live API serves.")
+    response = card("Response", f"""<div class="pg-status" id="pg-status"><span class="status-chip info">Waiting</span><span>No request sent yet.</span></div>
+<div class="gauge"><div class="gauge-top"><span class="gauge-label">Risk probability</span><span class="gauge-value mono" id="pg-pct">—</span></div>
+<div class="gauge-track" aria-hidden="true"><span class="gauge-zone low"></span><span class="gauge-zone mod"></span><span class="gauge-zone high"></span>
+<span class="gauge-fill" id="pg-fill"></span><span class="gauge-thr" title="Decision threshold 0.50"></span></div>
+<div class="gauge-scale mono"><span>0</span><span>30 · Moderate</span><span>50 · threshold</span><span>60 · High</span><span>100</span></div></div>
+<dl class="pg-facts">
+<div><dt>Risk class</dt><dd><span class="risk-badge" id="pg-class">—</span></dd></div>
+<div><dt>API risk band</dt><dd id="pg-band" class="mono">—</dd></div>
+<div><dt>Model version</dt><dd id="pg-version" class="mono">—</dd></div>
+<div><dt>Response latency</dt><dd id="pg-latency" class="mono">—</dd></div></dl>
+<p class="note" id="pg-explain">Risk class uses the model's decision threshold (0.50); the API's three bands are Low &lt; 30, Moderate 30–59, High ≥ 60.</p>
+<details class="raw"><summary>Raw JSON request &amp; response</summary>
+<div class="raw-grid"><div><div class="raw-label">Request</div><pre class="cmd" id="pg-req">{{}}</pre></div>
+<div><div class="raw-label">Response</div><pre class="cmd" id="pg-res">—</pre></div></div></details>
+<div class="curl-head"><span class="raw-label">cURL — run the same request from a terminal</span><button class="btn" id="pg-copy" type="button">Copy cURL</button></div>
+<pre class="cmd" id="pg-curl">—</pre>""",
+                    "Shown exactly as the API returned it." if sim else "Offline fallback unavailable: models/model.skops was not found at build time.",
+                    extra_class="pg-out", takeaway="Probability, decision and band from the model version that answered.")
+    data = json.dumps({"presets": {k: p["values"] for k, p in PLAYGROUND_PRESETS.items()},
+                       "notes": {k: p["note"] for k, p in PLAYGROUND_PRESETS.items()}, "sim": sim}, separators=(",", ":"))
+    data = data.replace("</", "<\\/")
+    return (f'<div class="pg">{request}{response}</div>'
+            f'<script type="application/json" id="pg-data">{data}</script>')
+
+
+def page_settings(d):
+    flags = d.get("flags", {})
+    return (card("Appearance", '<div class="seg" role="radiogroup" aria-label="Theme">'
+                 '<button type="button" data-theme-set="light">Light</button><button type="button" data-theme-set="dark">Dark</button></div>',
+                 "Light is the default; your choice is saved in this browser.")
+            + card("Data source", f'<dl class="facts"><div><dt>Built</dt><dd class="mono">{esc(d["generated"])}</dd></div><div><dt>Repository commit</dt><dd><code>{esc(d["commit"])}</code></dd></div>'
+                   f'<div><dt>Live API checked</dt><dd>{"yes" if flags.get("live") else "no"}</dd></div><div><dt>MLflow read live</dt><dd>{"yes" if flags.get("registry") else "no"}</dd></div>'
+                   f'<div><dt>Mode</dt><dd>{"local server (refresh rebuilds)" if d.get("mode") == "serve" else "static file"}</dd></div></dl>'
+                   '<pre class="cmd">python -m scripts.build_pipeline_dashboard --live --registry\npython -m scripts.build_pipeline_dashboard --live --registry --serve   # refresh rebuilds live</pre>',
+                   "This page is generated from the evidence files in the repository; nothing is entered by hand.")
+            + card("Print or save as PDF", '<button type="button" class="btn" id="print-btn">Print all pages</button>',
+                   "Prints every page in order with the navigation hidden."))
+
+
+# ------------------------------------------------------------------ shell, styles and behaviour
 CSS = r"""
-:root{--bg:#F3F6F8;--surface:#FFFFFF;--ink:#1E2B38;--muted:#5E6E7E;--line:#DCE4EA;--navy:#183153;--teal:#2F8086;
---teal-soft:#DCEEEE;--pass:#2E7D50;--warn:#B7791F;--fail:#B23A48;--info:#2E5E7E;--missing:#8795A3;--band1:#EAF0F6;--band2:#E3F1F0;
---band3:#EEF0F5;--shadow:0 1px 2px rgba(24,49,83,.06),0 8px 24px rgba(24,49,83,.06)}
-:root[data-theme="dark"]{--bg:#0F1A26;--surface:#162434;--ink:#E3EBF2;--muted:#9AABBB;--line:#2A3B4E;--navy:#9CC4E4;--teal:#6CC2C6;
---teal-soft:#1D3A3E;--pass:#5FC28A;--warn:#E5A84A;--fail:#EC7A86;--info:#86B4DA;--missing:#7D8C9B;--band1:#172B40;--band2:#14322F;--band3:#1E2538;
---shadow:none}
-@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#0F1A26;--surface:#162434;--ink:#E3EBF2;--muted:#9AABBB;--line:#2A3B4E;
---navy:#9CC4E4;--teal:#6CC2C6;--teal-soft:#1D3A3E;--pass:#5FC28A;--warn:#E5A84A;--fail:#EC7A86;--info:#86B4DA;--missing:#7D8C9B;
---band1:#172B40;--band2:#14322F;--band3:#1E2538;--shadow:none}}
-*{box-sizing:border-box}
+:root{--bg:#F7F8FA;--surface:#FFFFFF;--subtle:#F8FAFC;--ink:#0F172A;--ink-2:#334155;--ink-3:#64748B;--line:#E5E7EB;--line-2:#EEF0F3;
+--accent:#0F766E;--accent-bg:#E6F4F1;--slate:#475569;--slate2:#94A3B8;--slate3:#CBD5E1;--warn:#B45309;--warn-bg:#FEF3C7;--crit:#BE123C;--crit-bg:#FFE4E6;
+--pass:#0F766E;--pass-bg:#E6F4F1;--info:#475569;--info-bg:#F1F5F9;--missing:#94A3B8;--missing-bg:#F1F5F9;--hm:#B45309;--hm-cool:#E2E8F0;--radius:8px}
+:root[data-theme="dark"]{--bg:#0B1220;--surface:#111A2B;--subtle:#152036;--ink:#E2E8F0;--ink-2:#CBD5E1;--ink-3:#94A3B8;--line:#22304A;--line-2:#1A263B;
+--accent:#2DD4BF;--accent-bg:#0E2E2C;--slate:#94A3B8;--slate2:#64748B;--slate3:#475569;--warn:#F59E0B;--warn-bg:#2D2210;--crit:#FB7185;--crit-bg:#2E1520;
+--pass:#2DD4BF;--pass-bg:#0E2E2C;--info:#94A3B8;--info-bg:#1A263B;--missing:#64748B;--missing-bg:#1A263B;--hm:#F59E0B;--hm-cool:#22304A}
+*{box-sizing:border-box}html{scroll-padding-top:150px}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.55 "Plus Jakarta Sans",Inter,"Segoe UI",system-ui,-apple-system,Arial,sans-serif}
+a{color:var(--accent)}
+.mono,code,pre,.num,.kpi-value,.timeline time,.chart .val,.chart .axis,.step-value,.version-top strong,.facts dd.mono{font-family:"JetBrains Mono",Consolas,ui-monospace,monospace;font-variant-numeric:tabular-nums}
+code,pre{font-size:12.5px}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:4px}
+.ic{flex:none;display:block}
+.app{display:grid;grid-template-columns:240px 1fr;min-height:100vh}
+.sidebar{position:sticky;top:0;height:100vh;background:var(--surface);border-right:1px solid var(--line);display:flex;flex-direction:column;padding:16px 12px;overflow-y:auto}
+.brand{display:flex;align-items:center;gap:10px;padding:4px 8px 18px}
+.brand-mark{width:32px;height:32px;border-radius:8px;background:var(--accent);color:#fff;display:grid;place-items:center}
+:root[data-theme="dark"] .brand-mark{color:#0B1220}
+.brand strong{display:block;font-size:15px;line-height:1.2;letter-spacing:-.01em}.brand small{color:var(--ink-3);font-size:12px}
+.nav-group{margin-bottom:14px}
+.nav-label{font-size:11px;font-weight:700;letter-spacing:.08em;color:var(--ink-3);padding:0 10px 6px;text-transform:uppercase}
+.nav a{display:flex;align-items:center;gap:10px;padding:7px 10px;border-radius:6px;color:var(--ink-2);text-decoration:none;font-weight:500;font-size:13.5px;border-left:2px solid transparent}
+.nav a:hover{background:var(--subtle);color:var(--ink)}
+.nav a.active{background:var(--accent-bg);color:var(--accent);border-left-color:var(--accent);border-radius:0 6px 6px 0}
+.side-foot{margin-top:auto;padding:12px 10px 4px;color:var(--ink-3);font-size:12px;border-top:1px solid var(--line)}
+.side-foot a{color:var(--ink-2)}
+.main{min-width:0}
+.chrome{position:sticky;top:0;z-index:5;background:var(--bg);border-bottom:1px solid var(--line)}
+.topbar{display:flex;align-items:center;gap:14px;padding:12px 32px 10px}
+.crumbs{display:flex;align-items:center;gap:8px;min-width:0}.crumbs span{color:var(--ink-3)}.crumbs h1{margin:0;font-size:15px;font-weight:600;white-space:nowrap}
+.top-right{margin-left:auto;display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end}
+.pill{display:inline-flex;align-items:center;gap:7px;border:1px solid var(--line);background:var(--surface);border-radius:999px;padding:4px 11px;font-size:12.5px;color:var(--ink-3);white-space:nowrap}
+.pill b{font-weight:600;color:var(--ink)}
+.dot-status{width:8px;height:8px;border-radius:50%;background:var(--missing);display:inline-block;flex:none}
+.dot-status.pass{background:var(--pass)}.dot-status.warn{background:var(--warn)}.dot-status.fail{background:var(--crit)}.dot-status.info{background:var(--slate)}
+.btn{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);background:var(--surface);color:var(--ink);border-radius:6px;padding:6px 12px;font:inherit;font-size:13px;font-weight:600;cursor:pointer}
+.btn:hover{border-color:var(--slate2)}.btn[aria-busy="true"] .ic{animation:spin 1s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion:reduce){.btn[aria-busy="true"] .ic{animation:none}html{scroll-behavior:auto}}
 html{scroll-behavior:smooth}
-body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.55 "IBM Plex Sans","Segoe UI",system-ui,-apple-system,Roboto,Arial,sans-serif;
-font-variant-numeric:tabular-nums}
-a{color:var(--teal)}a:focus-visible,button:focus-visible{outline:3px solid var(--teal);outline-offset:2px;border-radius:4px}
-.wrap{max-width:1240px;margin:0 auto;padding:0 28px}
-.stage,.panel,.vital,.hero,section.phase,.stages>*{min-width:0}
-.evidence a,.stage li,.headline{overflow-wrap:anywhere}
-.strip-scroll,.chart-scroll{max-width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch}
-header.top{background:var(--surface);border-bottom:1px solid var(--line)}
-.top .wrap{display:flex;gap:24px;align-items:center;justify-content:space-between;padding-top:22px;padding-bottom:22px;flex-wrap:wrap}
-.brand h1{margin:0;font-size:26px;line-height:1.2;color:var(--navy);font-weight:600;letter-spacing:-.01em}
-.brand p{margin:4px 0 0;color:var(--muted);font-size:14px;max-width:62ch}
-.status-box{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
-.pill{display:inline-flex;align-items:center;gap:8px;border:1px solid var(--line);border-radius:999px;padding:6px 12px;font-size:13.5px;background:var(--surface)}
-.pill .dot{width:9px;height:9px;border-radius:50%;background:var(--missing)}
-.pill.pass .dot{background:var(--pass);box-shadow:0 0 0 4px color-mix(in srgb,var(--pass) 18%,transparent)}
-.pill.fail .dot{background:var(--fail)}
-.toggle{border:1px solid var(--line);background:var(--surface);color:var(--ink);border-radius:999px;padding:6px 12px;font:inherit;font-size:13.5px;cursor:pointer}
-.hero{padding:26px 0 6px}
-.hero h2{font-size:15px;font-weight:600;color:var(--muted);margin:0 0 10px}
-.strip{width:100%;height:auto;display:block;background:var(--surface);border:1px solid var(--line);border-radius:14px;box-shadow:var(--shadow)}
-.band{stroke:none}.band1{fill:var(--band1)}.band2{fill:var(--band2)}.band3{fill:var(--band3)}
-.band-label{font-size:13px;fill:var(--muted);font-weight:500}
-.trace{fill:none;stroke:var(--teal);stroke-width:2.4;stroke-linejoin:round;stroke-linecap:round;stroke-dasharray:2600;stroke-dashoffset:2600;animation:draw 1.6s ease-out .2s forwards}
-@keyframes draw{to{stroke-dashoffset:0}}
-@media (prefers-reduced-motion:reduce){.trace{animation:none;stroke-dashoffset:0}}
-.node circle{stroke:var(--surface);stroke-width:4}
-.node.pass circle{fill:var(--pass)}.node.warn circle{fill:var(--warn)}.node.fail circle{fill:var(--fail)}.node.info circle{fill:var(--info)}.node.missing circle{fill:var(--missing)}
-.glyph{fill:#fff;font-size:15px;font-weight:700}
-.node-label{fill:var(--ink);font-size:13px;font-weight:500}
-.node:hover circle,.node:focus circle{stroke:var(--teal)}
-.key{display:flex;flex-wrap:wrap;gap:16px;margin:10px 2px 0;color:var(--muted);font-size:13px}
-.key span{display:inline-flex;align-items:center;gap:6px}
-.key b{display:inline-grid;place-items:center;width:18px;height:18px;border-radius:50%;color:#fff;font-size:11px}
-.vitals{display:grid;grid-template-columns:repeat(5,1fr);gap:1px;background:var(--line);border:1px solid var(--line);border-radius:14px;overflow:hidden;margin:22px 0 6px}
-.vital{background:var(--surface);padding:16px 18px}
-.vital strong{display:block;font-size:26px;line-height:1.15;color:var(--navy);font-weight:600}
-.vital span{color:var(--muted);font-size:13px}
-.links{display:flex;flex-wrap:wrap;gap:8px 18px;margin:16px 2px 4px;font-size:14px}
-.links a{text-decoration:none;font-weight:500}.links a:hover{text-decoration:underline}
-section.phase{margin:34px 0 0}
-section.phase>h2{font-size:20px;color:var(--navy);margin:0 0 4px;font-weight:600}
-section.phase>p.lede{margin:0 0 14px;color:var(--muted);max-width:75ch}
-.stages{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(340px,100%),1fr));gap:14px}
-.stage{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:16px 18px 14px;box-shadow:var(--shadow);position:relative;scroll-margin-top:16px}
-.stage::before{content:"";position:absolute;left:0;top:14px;bottom:14px;width:4px;border-radius:0 3px 3px 0;background:var(--missing)}
-.stage.pass::before{background:var(--pass)}.stage.warn::before{background:var(--warn)}.stage.fail::before{background:var(--fail)}.stage.info::before{background:var(--info)}
-.stage header{display:flex;justify-content:space-between;align-items:baseline;gap:10px}
-.stage h3{margin:0;font-size:16px;font-weight:600}
-.badge{font-size:12px;font-weight:600;border-radius:999px;padding:2px 9px;white-space:nowrap}
-.badge.pass{color:var(--pass);background:color-mix(in srgb,var(--pass) 13%,transparent)}
-.badge.warn{color:var(--warn);background:color-mix(in srgb,var(--warn) 15%,transparent)}
-.badge.fail{color:var(--fail);background:color-mix(in srgb,var(--fail) 13%,transparent)}
-.badge.info{color:var(--info);background:color-mix(in srgb,var(--info) 13%,transparent)}
-.badge.missing{color:var(--missing);background:color-mix(in srgb,var(--missing) 15%,transparent)}
-.headline{margin:6px 0 8px;font-size:15px;font-weight:500;color:var(--navy)}
-.stage ul{margin:0;padding-left:18px;color:var(--ink);font-size:14px}.stage li{margin:3px 0}
-.evidence{margin-top:10px;font-size:12.5px;color:var(--muted);display:flex;flex-wrap:wrap;gap:6px;align-items:center}
-.evidence a{text-decoration:none;border:1px solid var(--line);border-radius:6px;padding:1px 7px;color:var(--ink)}
-.evidence a:hover{border-color:var(--teal);color:var(--teal)}
-.panel{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:18px 20px;box-shadow:var(--shadow);margin-top:14px}
-.panel h3{margin:0 0 4px;font-size:16px;font-weight:600}.panel p.sub{margin:0 0 10px;color:var(--muted);font-size:13.5px}
-.two{display:grid;grid-template-columns:1fr 1fr;gap:14px}
-.chart{width:100%;max-width:1140px;height:auto;display:block}
-.chart .grid{stroke:var(--line);stroke-width:1}.chart .tick{fill:var(--muted);font-size:12px}
-.chart .label{fill:var(--ink);font-size:13.5px}.chart .val{fill:var(--muted);font-size:12.5px}
-.chart .s-navy{fill:var(--navy)}.chart .s-teal{fill:var(--teal)}.chart .s-pass{fill:var(--pass)}.chart .s-warn{fill:var(--warn)}.chart .s-fail{fill:var(--fail)}
-.chart .threshold{stroke:var(--fail);stroke-width:1.5;stroke-dasharray:5 4}.chart .threshold-label{fill:var(--fail);font-size:12.5px;font-weight:600}
-.legend{display:flex;gap:16px;font-size:13px;color:var(--muted);margin-top:6px}.legend span{display:inline-flex;align-items:center;gap:6px}
-.sw{display:inline-block;width:12px;height:12px;border-radius:3px}.sw.s-navy{background:var(--navy)}.sw.s-teal{background:var(--teal)}
-.sw.s-pass{background:var(--pass)}.sw.s-warn{background:var(--warn)}
+.menu-btn{display:none}
+.stepper{padding:0 32px 10px}
+.steps{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));border:1px solid var(--line);border-radius:var(--radius);background:var(--surface);overflow:hidden}
+.step:nth-child(4)::before{content:"→"}
+.step{position:relative;display:flex;align-items:center;gap:10px;padding:9px 12px 9px 14px;text-decoration:none;color:var(--ink);border-left:1px solid var(--line-2);min-width:0}
+.step:first-child{border-left:0}
+.step+.step::before{content:"→";position:absolute;left:-8px;top:50%;transform:translateY(-50%);width:15px;height:15px;border-radius:50%;
+background:var(--surface);border:1px solid var(--line);color:var(--ink-3);font-size:10px;line-height:13px;text-align:center;z-index:1}
+.step::after{content:"";position:absolute;left:0;right:0;bottom:0;height:3px;background:transparent}
+.step.pass::after{background:var(--pass)}.step.warn::after{background:var(--warn)}.step.fail::after{background:var(--crit)}.step.info::after{background:var(--slate3)}
+.step:hover{background:var(--subtle)}
+.step.current{background:var(--accent-bg)}.step.upstream{background:color-mix(in srgb,var(--accent-bg) 45%,var(--surface))}
+.step-num{width:22px;height:22px;border-radius:50%;display:grid;place-items:center;font-size:11.5px;font-weight:700;border:1px solid var(--line);color:var(--ink-3);flex:none;font-family:"JetBrains Mono",monospace}
+.step.current .step-num,.step.upstream .step-num{background:var(--accent);border-color:var(--accent);color:#fff}
+:root[data-theme="dark"] .step.current .step-num,:root[data-theme="dark"] .step.upstream .step-num{color:#0B1220}
+.step-text{display:flex;flex-direction:column;min-width:0}
+.step-name{font-size:12.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.step-value{font-size:11.5px;color:var(--ink-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.step-state{margin-left:auto;font-size:12px;font-weight:700;color:var(--ink-3)}
+.step.pass .step-state{color:var(--pass)}.step.warn .step-state{color:var(--warn)}.step.fail .step-state{color:var(--crit)}
+.step-caption{margin:7px 2px 0;font-size:12.5px;color:var(--ink-3)}
+.content{padding:26px 32px 56px;max-width:1300px}
+.page{display:none}.page.active{display:block}
+.page-head{margin:0 0 20px}.page-head h2{margin:0;font-size:24px;font-weight:700;letter-spacing:-.02em}.page-head p{margin:6px 0 0;color:var(--ink-3);max-width:76ch}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);padding:20px 22px;margin-bottom:18px;min-width:0}
+.card-head{margin-bottom:14px}.card-head h3{margin:0;font-size:12px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--ink-3);display:flex;align-items:center;gap:6px}
+.card-head .takeaway{margin:6px 0 0;font-size:16px;font-weight:600;line-height:1.4;color:var(--ink);max-width:80ch;letter-spacing:-.005em}
+.card-head .sub{margin:4px 0 0;color:var(--ink-3);font-size:12.5px}
+.card-head:not(:has(.takeaway)) .sub{font-size:13px}
+.grid-2{display:grid;grid-template-columns:1fr 1fr;gap:18px;margin-bottom:18px}.grid-2>.card{margin-bottom:0}
+.kpi-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:18px}
+.kpi-grid.kpi-6{grid-template-columns:repeat(6,minmax(0,1fr))}
+.kpi{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);padding:14px 16px;min-width:0}
+.kpi-label{display:flex;align-items:center;gap:7px;color:var(--ink-3);font-size:12.5px;font-weight:600}
+.kpi-value{font-size:23px;font-weight:600;letter-spacing:-.02em;margin-top:6px;line-height:1.15}
+.kpi-note{color:var(--ink-3);font-size:12px;margin-top:3px}
+.tipicon{color:var(--ink-3);display:inline-flex;cursor:help}
+.status-chip{display:inline-flex;align-items:center;gap:5px;border-radius:5px;padding:1px 7px;font-size:12px;font-weight:700;white-space:nowrap}
+.status-chip.pass{background:var(--pass-bg);color:var(--pass)}.status-chip.warn{background:var(--warn-bg);color:var(--warn)}.status-chip.fail{background:var(--crit-bg);color:var(--crit)}
+.status-chip.info{background:var(--info-bg);color:var(--info)}.status-chip.missing{background:var(--missing-bg);color:var(--missing)}
+.phase-chip{font-size:12px;color:var(--ink-3)}
+.alert{display:flex;gap:12px;align-items:flex-start;background:var(--warn-bg);border:1px solid color-mix(in srgb,var(--warn) 35%,transparent);color:var(--ink);border-radius:var(--radius);padding:12px 16px;margin-bottom:18px}
+.alert-icon{flex:none;width:22px;height:22px;border-radius:50%;background:var(--warn);color:#fff;display:grid;place-items:center;font-weight:800}
+.alert strong{color:var(--warn)}.alert a{color:var(--warn);font-weight:600}
+.gates{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;margin-bottom:12px}
+.gate{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);padding:16px 18px}
+.gate-top{display:flex;justify-content:space-between;align-items:center;gap:8px}.gate-label{font-weight:700;font-size:13px}
+.gate-value{font-size:34px;font-weight:600;letter-spacing:-.03em;margin:8px 0 2px;color:var(--ink)}
+.gate-rule{font-size:12px;color:var(--ink-3)}
+.bar-track{position:relative;height:8px;background:var(--line-2);border-radius:99px;margin-top:12px}
+.bar-fill{position:absolute;left:0;top:0;bottom:0;background:var(--accent);border-radius:99px}
+.gate.fail .bar-fill{background:var(--crit)}
+.bar-mark{position:absolute;top:-4px;width:2px;height:16px;background:var(--ink);transform:translateX(-1px)}
+.secondary{display:flex;flex-wrap:wrap;align-items:center;gap:8px 22px;border:1px solid var(--line);background:var(--surface);border-radius:var(--radius);padding:10px 16px;margin-bottom:18px}
+.sec{display:flex;align-items:baseline;gap:8px}.sec-label{display:inline-flex;align-items:center;gap:5px;color:var(--ink-3);font-size:12.5px;font-weight:600}.sec-value{font-size:15px;font-weight:600}
+.sec-note{margin-left:auto;color:var(--ink-3);font-size:12px}
+.flow{display:grid;grid-template-columns:3fr 4fr 5fr;gap:10px}
+.flow-phase{border:1px solid var(--line-2);background:var(--subtle);border-radius:7px;padding:10px 10px 12px}
+.flow-phase-label{font-size:12px;color:var(--ink-3);margin-bottom:10px;font-weight:600}
+.flow-steps{display:flex;gap:4px;position:relative}
+.flow-steps::before{content:"";position:absolute;left:14px;right:14px;top:13px;height:2px;background:var(--line)}
+.flow-step{flex:1;display:flex;flex-direction:column;align-items:center;gap:6px;text-decoration:none;color:var(--ink);position:relative;min-width:0}
+.flow-dot{width:26px;height:26px;border-radius:50%;display:grid;place-items:center;font-size:12px;font-weight:700;color:#fff;background:var(--missing);box-shadow:0 0 0 3px var(--subtle)}
+.flow-step.pass .flow-dot{background:var(--pass)}.flow-step.warn .flow-dot{background:var(--warn)}.flow-step.fail .flow-dot{background:var(--crit)}.flow-step.info .flow-dot{background:var(--slate)}
+.flow-name{font-size:12px;font-weight:600;text-align:center;line-height:1.25}.flow-step:hover .flow-name{color:var(--accent)}
+.row-link{display:flex;gap:12px;align-items:flex-start;padding:10px 4px;border-top:1px solid var(--line-2);text-decoration:none;color:var(--ink)}
+.row-link:first-child{border-top:0}.row-link small{display:block;color:var(--ink-3);font-size:12.5px}.row-link:hover strong{color:var(--accent)}
+.timeline{list-style:none;margin:0;padding:0}.timeline li{display:grid;grid-template-columns:190px 1fr;gap:10px;padding:8px 0;border-top:1px solid var(--line-2)}
+.timeline li:first-child{border-top:0}.timeline time{color:var(--ink-3);font-size:12px}.timeline a{color:var(--ink);text-decoration:none}.timeline a:hover{color:var(--accent)}
+.quick-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+.quick{display:flex;align-items:center;gap:9px;padding:10px 12px;border:1px solid var(--line);border-radius:7px;text-decoration:none;color:var(--ink);font-weight:600}
+.quick:hover{border-color:var(--accent);color:var(--accent)}
+.toolbar{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px}
+.chip-btn{border:1px solid var(--line);background:var(--surface);color:var(--ink-2);border-radius:999px;padding:4px 11px;font:inherit;font-size:12.5px;font-weight:600;cursor:pointer}
+.chip-btn.on{background:var(--ink);border-color:var(--ink);color:var(--surface)}
+.stage-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(300px,100%),1fr));gap:12px}
+.stage{border:1px solid var(--line);border-radius:7px;padding:14px;background:var(--surface);scroll-margin-top:160px}
+.stage.flash{box-shadow:0 0 0 2px var(--accent)}
+.stage-top{display:flex;justify-content:space-between;align-items:center}.stage h4{margin:8px 0 2px;font-size:14px}
+.stage-headline{margin:0 0 8px;color:var(--accent);font-weight:600}.stage ul{margin:0;padding-left:17px;color:var(--ink-2);font-size:13px}.stage li{margin:2px 0}
+.evidence{display:flex;flex-wrap:wrap;gap:5px;margin-top:10px}.evidence a{font-family:"JetBrains Mono",monospace;font-size:11px;color:var(--ink-3);text-decoration:none;border:1px solid var(--line);border-radius:4px;padding:1px 6px;overflow-wrap:anywhere}
+.evidence a:hover{color:var(--accent);border-color:var(--accent)}
 .table-wrap{overflow-x:auto}
-table{border-collapse:collapse;width:100%;font-size:14px}
-th{text-align:left;font-weight:600;color:var(--muted);border-bottom:2px solid var(--line);padding:8px 10px;white-space:nowrap}
-td{border-bottom:1px solid var(--line);padding:7px 10px}
-td.num,th.num{text-align:right}
-.tag{font-weight:600;border-radius:6px;padding:1px 7px;font-size:12.5px}
-.tag.yes{color:var(--warn);background:color-mix(in srgb,var(--warn) 15%,transparent)}
-.tag.no{color:var(--pass);background:color-mix(in srgb,var(--pass) 13%,transparent)}
-.version{display:flex;gap:12px;flex-wrap:wrap}
-.ver{flex:1 1 180px;border:1px solid var(--line);border-radius:10px;padding:12px 14px}
-.ver.champion{border-color:var(--navy);box-shadow:inset 0 0 0 1px var(--navy)}
-.ver b{font-size:22px;color:var(--navy)}.ver span{display:block;color:var(--muted);font-size:13px}
-figure{margin:0}figure img{width:100%;border-radius:8px;border:1px solid var(--line);display:block}
-figcaption{color:var(--muted);font-size:13px;margin-top:6px}
-footer{color:var(--muted);font-size:13px;padding:30px 0 40px;margin-top:30px;border-top:1px solid var(--line)}
-@media (max-width:900px){.vitals{grid-template-columns:repeat(2,1fr)}.vital:last-child{grid-column:1/-1}.two{grid-template-columns:1fr}.stages{grid-template-columns:1fr}}
-@media (max-width:640px){.wrap{padding:0 16px}.brand h1{font-size:21px}.strip{min-width:860px}.chart{min-width:720px}.stages{grid-template-columns:minmax(0,1fr)}.vitals{grid-template-columns:repeat(2,minmax(0,1fr))}.vital strong{font-size:22px}.vital:last-child{grid-column:1/-1}.status-box{width:100%}}
-@media print{.toggle{display:none}body{background:#fff}.stage,.panel,.strip{box-shadow:none;break-inside:avoid}}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th{text-align:left;font-weight:700;color:var(--ink-3);font-size:11.5px;letter-spacing:.03em;padding:8px 10px;border-bottom:1px solid var(--line);white-space:nowrap;background:var(--subtle)}
+td{padding:8px 10px;border-bottom:1px solid var(--line-2);vertical-align:top}
+tbody tr:hover td{background:var(--subtle)}
+.num{text-align:right;white-space:nowrap}.mono-cell{font-family:"JetBrains Mono",Consolas,monospace;font-size:12px;color:var(--ink-3)}
+tr.champion-row td{background:var(--accent-bg)}tr.champion-row td:first-child{box-shadow:inset 3px 0 0 var(--accent);font-weight:600}
+.badge-champ{display:inline-block;margin-left:6px;font-size:11px;font-weight:700;color:var(--accent);border:1px solid var(--accent);border-radius:4px;padding:0 6px}
+th[data-sort]{cursor:pointer}th[data-sort]::after{content:" ↕";color:var(--slate2)}th[data-dir="desc"]::after{content:" ↓"}th[data-dir="asc"]::after{content:" ↑"}
+.tag{border-radius:4px;padding:1px 6px;font-size:12px;font-weight:700}.tag.yes{background:var(--warn-bg);color:var(--warn)}.tag.no{background:var(--pass-bg);color:var(--pass)}
+.search{display:flex;align-items:center;gap:8px;border:1px solid var(--line);border-radius:6px;padding:6px 10px;margin-bottom:10px;max-width:320px;color:var(--ink-3);background:var(--surface)}
+.search input{border:0;outline:0;background:transparent;font:inherit;color:var(--ink);width:100%}
+.note{color:var(--ink-3);font-size:12.5px;margin:8px 0 0}
+.empty{display:flex;flex-direction:column;gap:3px;align-items:flex-start;padding:16px;border:1px dashed var(--line);border-radius:7px;color:var(--ink-3)}
+.empty strong{color:var(--ink)}
+.chart{width:100%;height:auto;display:block}
+.chart .grid{stroke:var(--line-2);stroke-width:1}.chart .axis{fill:var(--ink-3);font-size:11px}.chart .cat{fill:var(--ink);font-size:12.5px;font-family:"Plus Jakarta Sans",sans-serif}.chart .val{fill:var(--ink-2);font-size:11.5px}
+.chart .bar:hover{opacity:.8}
+.s-navy,.s-teal,.s-pass{fill:var(--accent);stroke:var(--accent)}.s-indigo,.s-slate{fill:var(--slate);stroke:var(--slate)}.s-slate2{fill:var(--slate2);stroke:var(--slate2)}
+.s-grey,.s-slate3{fill:var(--slate3);stroke:var(--slate3)}.s-warn{fill:var(--warn);stroke:var(--warn)}.s-crit{fill:var(--crit);stroke:var(--crit)}
+.chart .line{fill:none;stroke-width:2.2}.chart .pt{stroke:var(--surface);stroke-width:2}
+.chart .limit{stroke:var(--crit);stroke-dasharray:4 4;stroke-width:1.3}.chart .limit-label{fill:var(--crit);font-size:11.5px;font-weight:700}
+.legend{display:flex;flex-wrap:wrap;gap:14px;margin-top:8px;font-size:12.5px;color:var(--ink-3)}.legend span{display:inline-flex;align-items:center;gap:6px}
+.sw{width:10px;height:10px;border-radius:2px;display:inline-block}.sw.s-navy,.sw.s-teal{background:var(--accent)}.sw.s-indigo,.sw.s-slate{background:var(--slate)}.sw.s-slate2{background:var(--slate2)}
+.sw.s-grey,.sw.s-slate3{background:var(--slate3)}.sw.s-warn{background:var(--warn)}.sw.s-crit{background:var(--crit)}.sw.s-cool{background:var(--hm-cool)}.sw.s-hot{background:var(--hm)}
+.donut-track{fill:none;stroke:var(--line-2);stroke-width:20}.donut-seg{fill:none;stroke-width:20}.donut-seg.s-slate{stroke:var(--slate3)}.donut-seg.s-crit{stroke:var(--crit)}
+.donut-seg.s-navy{stroke:var(--accent)}.donut-seg.s-indigo{stroke:var(--slate)}
+.donut-value{font-size:22px;font-weight:600;fill:var(--ink);font-family:"JetBrains Mono",monospace}.donut-label{font-size:12px;fill:var(--ink-3)}.center{display:flex;flex-direction:column;align-items:center}
+.heatmap th{background:transparent;font-weight:600;color:var(--ink-3);letter-spacing:0}.heatmap th[scope="row"]{white-space:nowrap}
+.heatmap thead th{font-size:11.5px;text-align:center;white-space:normal;min-width:72px}
+.hm-cell{text-align:center;font-size:12px;border:2px solid var(--surface);background:color-mix(in srgb,var(--hm-cool) calc((1 - var(--lvl)) * 100%),color-mix(in srgb,var(--hm) 45%,var(--hm-cool)));color:var(--ink);font-family:"JetBrains Mono",monospace}
+.hm-cell.hm-hot{background:color-mix(in srgb,var(--hm) calc(30% + var(--lvl) * 60%),var(--surface));font-weight:700}
+.hm-na{color:var(--ink-3);text-align:center}
+.cm{display:grid;grid-template-columns:150px 1fr 1fr;gap:6px;max-width:560px}
+.cm-h{font-size:12px;color:var(--ink-3);display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;font-weight:600}.cm-h.side{align-items:flex-start;text-align:left}
+.cm-c{border-radius:7px;padding:14px 10px;text-align:center;display:flex;flex-direction:column;gap:2px}
+.cm-c b{font-size:26px;font-weight:600}.cm-c span{font-size:12.5px;font-weight:700}.cm-c small{font-size:11.5px;color:var(--ink-3)}
+.cm-c.good{background:var(--accent);color:#fff}.cm-c.good small{color:rgba(255,255,255,.8)}
+:root[data-theme="dark"] .cm-c.good{color:#0B1220}:root[data-theme="dark"] .cm-c.good small{color:#0B1220}
+.cm-c.neutral{background:var(--info-bg);color:var(--slate)}.cm-c.crit{background:var(--crit-bg);color:var(--crit)}.cm-c.warnc{background:var(--warn-bg);color:var(--warn)}
+figure{margin:0}figure img{width:100%;border-radius:6px;border:1px solid var(--line);display:block;background:#fff}
+.facts{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:10px 18px;margin:0 0 12px}.facts dt{color:var(--ink-3);font-size:12px}.facts dd{margin:2px 0 0;font-weight:600;overflow-wrap:anywhere}
+.versions{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:10px}
+.version{border:1px solid var(--line);border-radius:7px;padding:12px 14px;display:flex;flex-direction:column;gap:3px;color:var(--ink-3);font-size:12.5px}
+.version.champion{border-color:var(--accent);box-shadow:inset 3px 0 0 var(--accent)}
+.version-top{display:flex;align-items:center;gap:8px}.version-top strong{font-size:20px;color:var(--ink)}
+.alias{font-size:11.5px;font-weight:700;color:var(--accent);background:var(--accent-bg);border-radius:4px;padding:1px 6px}
+.checklist{list-style:none;padding:0;margin:0 0 12px}.checklist li{display:flex;gap:10px;align-items:center;padding:6px 0;border-top:1px solid var(--line-2)}.checklist li:first-child{border-top:0}
+.decision{border-left:3px solid var(--accent);background:var(--subtle);padding:10px 14px;border-radius:0 6px 6px 0}.decision strong{display:block}.decision span{color:var(--ink-3);font-size:12.5px}
+.decision.pending{border-left-color:var(--warn)}
+.jobs{list-style:none;padding:0;margin:0}.jobs li{display:grid;grid-template-columns:240px 1fr;gap:10px;padding:8px 0;border-top:1px solid var(--line-2)}.jobs li:first-child{border-top:0}.jobs span{color:var(--ink-3)}
+.filelist{list-style:none;padding:0;margin:0}.filelist a{display:flex;gap:9px;align-items:center;padding:7px 4px;border-top:1px solid var(--line-2);text-decoration:none;color:var(--ink)}
+.filelist li:first-child a{border-top:0}.filelist a span{flex:1;overflow-wrap:anywhere;font-family:"JetBrains Mono",monospace;font-size:12.5px}.filelist a:hover{color:var(--accent)}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:7px;overflow:hidden;margin-bottom:12px}.seg button{border:0;background:var(--surface);color:var(--ink-2);padding:6px 14px;font:inherit;font-weight:600;font-size:12.5px;cursor:pointer}
+.seg button+button{border-left:1px solid var(--line)}.seg button.on{background:var(--ink);color:var(--surface)}
+.cmd{background:var(--subtle);border:1px solid var(--line);border-radius:6px;padding:10px 12px;margin:0;white-space:pre-wrap;overflow-wrap:anywhere}
+#tooltip{position:fixed;z-index:50;pointer-events:none;background:#0F172A;color:#fff;font-size:12px;padding:5px 8px;border-radius:5px;max-width:300px;opacity:0;transition:opacity .1s}
+#tooltip.show{opacity:1}
+.toast{position:fixed;right:20px;bottom:20px;z-index:40;background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:12px 14px;max-width:380px;box-shadow:0 8px 24px rgba(15,23,42,.12);display:none}
+.toast.show{display:block}.toast pre{margin:8px 0 0}
+.page-foot{color:var(--ink-3);font-size:12px;margin-top:28px;border-top:1px solid var(--line);padding-top:14px}
+.backdrop{display:none}
+.topbar{flex-wrap:nowrap}.top-right{flex-wrap:nowrap;gap:6px}.top-right .pill{padding:3px 9px}.top-right .btn{padding:5px 10px;white-space:nowrap}
+.kpi-label{flex-wrap:nowrap;white-space:nowrap;min-width:0}.kpi-label>span:not(.dot-status):not(.tipicon){overflow:hidden;text-overflow:ellipsis}.kpi-label .tipicon{margin-left:auto}
+.page-head{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;flex-wrap:wrap}
+.head-actions{display:flex;gap:8px;flex-wrap:wrap}.link-btn{text-decoration:none}.link-btn:hover{border-color:var(--accent);color:var(--accent)}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}.btn.primary:hover{filter:brightness(1.08)}
+:root[data-theme="dark"] .btn.primary{color:#0B1220}
+.stack-label{padding:12px 0 6px}.stack{display:grid;gap:2px;margin:0 -6px}
+.stack-link{display:flex;align-items:center;gap:8px;padding:5px 6px;border-radius:6px;text-decoration:none;color:var(--ink-2)}
+.stack-link:hover{background:var(--subtle);color:var(--accent)}.stack-link span{flex:1;min-width:0;line-height:1.2}
+.stack-link strong{display:block;font-size:12.5px;font-weight:600}.stack-link small{font-size:11px;color:var(--ink-3)}.stack-link>.ic:last-child{color:var(--ink-3)}
+.pg{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:18px;align-items:start}.pg>.card{margin-bottom:0}
+.pg-out{position:sticky;top:150px}
+.presets{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.preset{display:flex;flex-direction:column;gap:2px;text-align:left;border:1px solid var(--line);background:var(--surface);border-radius:7px;padding:9px 11px;font:inherit;color:var(--ink);cursor:pointer}
+.preset strong{font-size:13px}.preset small{color:var(--ink-3);font-size:11.5px;line-height:1.35}
+.preset:hover{border-color:var(--slate2)}.preset.on{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent);background:var(--accent-bg)}
+.preset[data-preset="young"].on{border-color:var(--warn);box-shadow:inset 0 0 0 1px var(--warn);background:var(--warn-bg)}
+.preset-note{margin:10px 0 14px;font-size:12.5px;color:var(--ink-3)}
+.fields{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px 12px}
+.field{display:flex;flex-direction:column;gap:4px;min-width:0}.field span{font-size:12px;font-weight:600;color:var(--ink-2)}
+.field.wide{margin-bottom:14px}
+.field input,.field select{font:inherit;font-size:13px;color:var(--ink);background:var(--surface);border:1px solid var(--line);border-radius:6px;padding:6px 9px;min-width:0;width:100%}
+.field input{font-family:"JetBrains Mono",monospace;font-variant-numeric:tabular-nums}
+.field input:focus,.field select:focus{outline:2px solid color-mix(in srgb,var(--accent) 35%,transparent);border-color:var(--accent)}
+.field input:invalid:not(:placeholder-shown){border-color:var(--crit)}
+.more{margin-top:12px;border-top:1px solid var(--line-2);padding-top:10px}.more summary{cursor:pointer;font-weight:600;font-size:13px;color:var(--ink-2);margin-bottom:10px}
+.pg-actions{display:flex;gap:8px;margin-top:16px}
+.pg-status{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:13px;color:var(--ink-2);margin-bottom:16px;min-height:24px}
+.gauge-top{display:flex;justify-content:space-between;align-items:baseline}.gauge-label{font-size:12px;font-weight:700;color:var(--ink-3);text-transform:uppercase;letter-spacing:.06em}
+.gauge-value{font-size:44px;font-weight:600;letter-spacing:-.03em;line-height:1.1}
+.gauge-track{position:relative;height:14px;border-radius:99px;overflow:hidden;display:flex;margin-top:8px;background:var(--line-2)}
+.gauge-zone{height:100%;opacity:.35}.gauge-zone.low{width:30%;background:var(--slate3)}.gauge-zone.mod{width:30%;background:var(--warn-bg)}.gauge-zone.high{width:40%;background:var(--crit-bg)}
+.gauge-fill{position:absolute;left:0;top:0;bottom:0;width:0;background:var(--accent);border-radius:99px;transition:width .5s ease}
+.gauge-fill.high{background:var(--crit)}
+.gauge-thr{position:absolute;left:50%;top:-2px;bottom:-2px;width:2px;background:var(--ink)}
+.gauge-scale{position:relative;height:16px;font-size:10.5px;color:var(--ink-3);margin-top:4px}
+.gauge-scale span{position:absolute;transform:translateX(-50%);white-space:nowrap}.gauge-scale span:nth-child(1){left:0;transform:none}
+.gauge-scale span:nth-child(2){left:30%}.gauge-scale span:nth-child(3){left:50%;top:0;display:none}.gauge-scale span:nth-child(4){left:60%}.gauge-scale span:nth-child(5){right:0;left:auto;transform:none}
+.pg-facts{display:grid;grid-template-columns:1fr 1fr;gap:12px 18px;margin:18px 0 6px}.pg-facts dt{font-size:12px;color:var(--ink-3)}.pg-facts dd{margin:3px 0 0;font-size:16px;font-weight:600}
+.risk-badge{display:inline-block;border-radius:5px;padding:2px 9px;font-size:13.5px;font-weight:700;background:var(--info-bg);color:var(--slate)}
+.risk-badge.high{background:var(--crit-bg);color:var(--crit)}.risk-badge.low{background:var(--pass-bg);color:var(--pass)}
+.raw{margin:14px 0 10px;border-top:1px solid var(--line-2);padding-top:10px}.raw summary{cursor:pointer;font-weight:600;font-size:13px;color:var(--ink-2)}
+.raw-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:10px}.raw-label{font-size:11.5px;font-weight:700;color:var(--ink-3);text-transform:uppercase;letter-spacing:.05em;display:block;margin-bottom:4px}
+.raw pre{max-height:260px;overflow:auto;font-size:11.5px}
+.curl-head{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px}.curl-head .raw-label{margin:0}
+#pg-curl{font-size:11.5px;max-height:160px;overflow:auto}
+@media (max-width:1240px){.kpi-grid.kpi-6{grid-template-columns:repeat(3,minmax(0,1fr))}.quick-grid{grid-template-columns:repeat(2,1fr)}.steps{grid-template-columns:repeat(3,minmax(0,1fr))}
+.step:nth-child(4){border-left:0}.step:nth-child(n+4){border-top:1px solid var(--line-2)}.step:nth-child(4)::before{display:none}}
+@media (max-width:1024px){.app{grid-template-columns:1fr}.sidebar{position:fixed;left:0;top:0;bottom:0;width:252px;z-index:30;transform:translateX(-100%);transition:transform .2s}
+.app.nav-open .sidebar{transform:none}.app.nav-open .backdrop{display:block;position:fixed;inset:0;background:rgba(15,23,42,.35);z-index:20}
+.menu-btn{display:inline-flex}.grid-2{grid-template-columns:1fr}.pg{grid-template-columns:1fr}.pg-out{position:static}.kpi-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.flow{grid-template-columns:1fr}.gates{grid-template-columns:1fr}
+.chrome{position:static}html{scroll-padding-top:16px}}
+@media (max-width:640px){.content{padding:18px 16px 40px}.topbar{padding:10px 16px}.stepper{padding:0 16px 10px}.steps{grid-template-columns:repeat(2,minmax(0,1fr))}
+.step:nth-child(odd){border-left:0}.step:nth-child(4){border-left:1px solid var(--line-2)}.step:nth-child(n+3){border-top:1px solid var(--line-2)}
+.top-right .pill{display:none}.top-right{flex-wrap:nowrap}.crumbs>span{display:none}.crumbs h1{overflow:hidden;text-overflow:ellipsis}.kpi-grid,.kpi-grid.kpi-6{grid-template-columns:1fr 1fr}.timeline li{grid-template-columns:1fr}.jobs li{grid-template-columns:1fr}.cm{grid-template-columns:100px 1fr 1fr}.sec-note{margin-left:0}.fields{grid-template-columns:1fr 1fr}.presets{grid-template-columns:1fr}.raw-grid{grid-template-columns:1fr}
+.step+.step::before{display:none}#refresh span{display:none}}
+@media print{@page{margin:14mm}body{background:#fff;font-size:12px}.sidebar,.chrome,#tooltip,.toast,.menu-btn,.view-toggle,.toolbar,.search,#print-btn,.head-actions,#page-playground{display:none!important}
+.app{display:block}.content{padding:0;max-width:none}.page{display:block!important;break-before:page}.page:first-of-type{break-before:auto}
+.card,.gate,.kpi,.stage,.alert{break-inside:avoid;box-shadow:none}.view[hidden]{display:block!important}a{color:inherit;text-decoration:none}}
 """
 
 JS = r"""
 (function(){
-  var root=document.documentElement, btn=document.getElementById('theme');
-  function label(){btn.textContent=(root.dataset.theme==='dark'||(!root.dataset.theme&&matchMedia('(prefers-color-scheme: dark)').matches))?'Light mode':'Dark mode';}
-  try{var saved=localStorage.getItem('ms-theme'); if(saved){root.dataset.theme=saved;}}catch(e){}
-  label();
-  btn.addEventListener('click',function(){
-    var dark=root.dataset.theme==='dark'||(!root.dataset.theme&&matchMedia('(prefers-color-scheme: dark)').matches);
-    root.dataset.theme=dark?'light':'dark'; try{localStorage.setItem('ms-theme',root.dataset.theme);}catch(e){} label();
+  var root=document.documentElement, app=document.querySelector('.app');
+  function getTheme(){try{return localStorage.getItem('ms-theme')||'light';}catch(e){return 'light';}}
+  function applyTheme(t){if(t!=='dark'){t='light';} root.dataset.theme=t; try{localStorage.setItem('ms-theme',t);}catch(e){}
+    document.querySelectorAll('[data-theme-set]').forEach(function(b){b.classList.toggle('on',b.dataset.themeSet===t);});
+    var tg=document.getElementById('theme-toggle'); if(tg){tg.setAttribute('aria-pressed',t==='dark'); tg.querySelector('span').textContent=t==='dark'?'Light':'Dark';}}
+  applyTheme(getTheme());
+  document.querySelectorAll('[data-theme-set]').forEach(function(b){b.addEventListener('click',function(){applyTheme(b.dataset.themeSet);});});
+  var tg=document.getElementById('theme-toggle'); tg.addEventListener('click',function(){applyTheme(root.dataset.theme==='dark'?'light':'dark');});
+
+  var pages=[].slice.call(document.querySelectorAll('.page')), links=[].slice.call(document.querySelectorAll('.nav a[data-page]'));
+  var steps=[].slice.call(document.querySelectorAll('.step')), caption=document.getElementById('step-caption');
+  var titles={}; links.forEach(function(a){titles[a.dataset.page]=a.textContent.trim();});
+  function markSteps(page){
+    var current=-1; steps.forEach(function(s,i){if(s.dataset.pageLink===page&&current<0){current=i;}});
+    steps.forEach(function(s,i){s.classList.toggle('current',i===current); s.classList.toggle('upstream',current>=0&&i<current);
+      if(i===current){s.setAttribute('aria-current','step');}else{s.removeAttribute('aria-current');}});
+    caption.textContent=current>=0?steps[current].dataset.caption:'Six lifecycle steps; select one to open it. Data flows left to right into the live model.';
+  }
+  function show(hash){
+    var id=(hash||'').replace('#','')||'overview', target=document.getElementById(id), page=id;
+    if(!document.getElementById('page-'+id)){ var host=target&&target.closest('.page'); page=host?host.id.replace('page-',''):'overview'; }
+    pages.forEach(function(p){p.classList.toggle('active',p.id==='page-'+page);});
+    links.forEach(function(a){var on=a.dataset.page===page; a.classList.toggle('active',on); if(on){a.setAttribute('aria-current','page');}else{a.removeAttribute('aria-current');}});
+    document.getElementById('page-title').textContent=titles[page]||'Overview';
+    document.title=(titles[page]||'Overview')+' · MediSentinel MLOps';
+    markSteps(page); app.classList.remove('nav-open');
+    if(target&&!document.getElementById('page-'+id)){ requestAnimationFrame(function(){target.scrollIntoView({block:'start',behavior:'smooth'}); target.classList.add('flash'); setTimeout(function(){target.classList.remove('flash');},1600);}); }
+    else { window.scrollTo({top:0}); }
+  }
+  window.addEventListener('hashchange',function(){show(location.hash);}); show(location.hash);
+  steps.forEach(function(s){s.addEventListener('mouseenter',function(){caption.textContent=s.dataset.caption;});
+    s.addEventListener('mouseleave',function(){markSteps(document.querySelector('.page.active').id.replace('page-',''));});});
+  document.getElementById('menu').addEventListener('click',function(){app.classList.toggle('nav-open');});
+  document.querySelector('.backdrop').addEventListener('click',function(){app.classList.remove('nav-open');});
+
+  document.querySelectorAll('[data-filter]').forEach(function(btn){btn.addEventListener('click',function(){
+    document.querySelectorAll('[data-filter]').forEach(function(b){b.classList.toggle('on',b===btn);});
+    document.querySelectorAll('.stage').forEach(function(s){s.style.display=(btn.dataset.filter==='all'||s.dataset.status===btn.dataset.filter)?'':'none';});});});
+  document.querySelectorAll('[data-filter-table]').forEach(function(input){input.addEventListener('input',function(){
+    var q=input.value.trim().toLowerCase(); document.querySelectorAll('#'+input.dataset.filterTable+' tbody tr').forEach(function(tr){
+      tr.style.display=!q||(tr.dataset.search||tr.textContent.toLowerCase()).indexOf(q)>-1?'':'none';});});});
+  document.querySelectorAll('table.sortable th[data-sort]').forEach(function(th){th.addEventListener('click',function(){
+    var table=th.closest('table'), idx=[].indexOf.call(th.parentNode.children,th), body=table.tBodies[0];
+    var dir=th.dataset.dir==='desc'?'asc':'desc'; table.querySelectorAll('th').forEach(function(h){delete h.dataset.dir;}); th.dataset.dir=dir;
+    [].slice.call(body.rows).sort(function(a,b){var x=parseFloat(a.cells[idx].dataset.v),y=parseFloat(b.cells[idx].dataset.v);return dir==='desc'?y-x:x-y;}).forEach(function(r){body.appendChild(r);});});});
+  document.querySelectorAll('.view-toggle').forEach(function(group){var host=group.parentNode;
+    group.querySelectorAll('[data-view]').forEach(function(btn){btn.addEventListener('click',function(){
+      group.querySelectorAll('[data-view]').forEach(function(b){var on=b===btn; b.classList.toggle('on',on); b.setAttribute('aria-selected',on);});
+      host.querySelectorAll('[data-view-panel]').forEach(function(p){p.hidden=p.dataset.viewPanel!==btn.dataset.view;});});});});
+
+  var tip=document.getElementById('tooltip');
+  function move(e){tip.style.left=Math.min(e.clientX+14,innerWidth-tip.offsetWidth-8)+'px'; tip.style.top=(e.clientY+16)+'px';}
+  document.addEventListener('mouseover',function(e){var t=e.target.closest('[data-tip]'); if(!t){tip.classList.remove('show');return;} tip.textContent=t.dataset.tip; tip.classList.add('show'); move(e);});
+  document.addEventListener('mousemove',function(e){if(tip.classList.contains('show')){move(e);}});
+  document.addEventListener('focusin',function(e){var t=e.target.closest('[data-tip]'); if(!t){return;} var r=t.getBoundingClientRect(); tip.textContent=t.dataset.tip; tip.classList.add('show'); tip.style.left=r.left+'px'; tip.style.top=(r.bottom+6)+'px';});
+  document.addEventListener('focusout',function(){tip.classList.remove('show');});
+
+  var built=new Date(document.body.dataset.built);
+  function ago(){var m=Math.round((Date.now()-built)/60000); var el=document.getElementById('ago'); if(!el||isNaN(m)){return;}
+    el.textContent=m<1?'just now':m<60?m+' min ago':m<1440?Math.round(m/60)+' h ago':Math.round(m/1440)+' d ago';}
+  ago(); setInterval(ago,60000);
+
+  var refresh=document.getElementById('refresh'), toast=document.getElementById('toast');
+  refresh.addEventListener('click',function(){
+    if(document.body.dataset.mode==='serve'){refresh.setAttribute('aria-busy','true'); refresh.disabled=true;
+      fetch('/rebuild',{method:'POST'}).then(function(r){if(!r.ok){throw new Error('HTTP '+r.status);} location.reload();})
+        .catch(function(err){refresh.removeAttribute('aria-busy'); refresh.disabled=false; toast.querySelector('p').textContent='Refresh failed: '+err.message+'. Is the dashboard server still running?'; toast.classList.add('show');});
+    } else { toast.classList.add('show'); }
   });
+  document.getElementById('toast-close').addEventListener('click',function(){toast.classList.remove('show');});
+  document.getElementById('copy-cmd').addEventListener('click',function(){var t=toast.querySelector('pre').textContent;
+    (navigator.clipboard?navigator.clipboard.writeText(t):Promise.reject()).then(function(){document.getElementById('copy-cmd').textContent='Copied';}).catch(function(){});});
+  (function playground(){
+    var form=document.getElementById('pg-form'); if(!form){return;}
+    var data=JSON.parse(document.getElementById('pg-data').textContent), sim=data.sim;
+    var base=document.getElementById('pg-base'), run=document.getElementById('pg-run'), note=document.getElementById('pg-preset-note');
+    var $=function(id){return document.getElementById(id);}, defaultNote=note.textContent, last=null;
+    try{var saved=localStorage.getItem('ms-api-base'); if(saved){base.value=saved;}}catch(e){}
+    function payload(){var p={}; form.querySelectorAll('[name]').forEach(function(el){if(el.value===''){return;}
+      p[el.name]=el.dataset.kind==='number'?Number(el.value):el.value;}); return p;}
+    function fill(values){form.querySelectorAll('[name]').forEach(function(el){var v=values[el.name]; el.value=(v===undefined||v===null)?'':String(v);
+      if(el.tagName==='SELECT'&&v!=null&&el.value===''){[].forEach.call(el.options,function(o){if(o.value!==''&&Number(o.value)===Number(v)){el.value=o.value;}});}});
+      if(values.education!=null||values.waist_cm!=null){form.querySelector('details.more').open=false;}}
+    function curl(p){return "curl -X POST '"+endpoint()+"' \\\n  -H 'Content-Type: application/json' \\\n  -d '"+JSON.stringify(p)+"'";}
+    function endpoint(){return base.value.trim().replace(/\/+$/,'')+'/predict';}
+    function refreshPreview(){var p=payload(); $('pg-req').textContent=JSON.stringify(p,null,2); $('pg-curl').textContent=curl(p);}
+    document.querySelectorAll('[data-preset]').forEach(function(b){b.addEventListener('click',function(){
+      document.querySelectorAll('[data-preset]').forEach(function(x){x.classList.toggle('on',x===b);});
+      form.reset(); fill(data.presets[b.dataset.preset]); note.textContent=data.notes[b.dataset.preset]; refreshPreview();});});
+    form.addEventListener('input',function(){document.querySelectorAll('[data-preset]').forEach(function(x){x.classList.remove('on');}); note.textContent=defaultNote; refreshPreview();});
+    base.addEventListener('change',function(){try{localStorage.setItem('ms-api-base',base.value.trim());}catch(e){} refreshPreview();});
+    $('pg-clear').addEventListener('click',function(){form.reset(); try{base.value=localStorage.getItem('ms-api-base')||base.defaultValue;}catch(e){base.value=base.defaultValue;}
+      document.querySelectorAll('[data-preset]').forEach(function(x){x.classList.remove('on');}); note.textContent=defaultNote; refreshPreview();});
+    function simulate(p){var z=sim.intercept,k=0;
+      sim.numeric.forEach(function(f){var v=p[f.name]; if(v==null){v=f.median;} z+=sim.coef[k++]*((v-f.mean)/f.scale);});
+      sim.categorical.forEach(function(f){var v=p[f.name]; if(v==null){v=f.fill;} f.categories.forEach(function(c){z+=sim.coef[k++]*(String(c)===String(v)||Number(c)===Number(v)?1:0);});});
+      var prob=1/(1+Math.exp(-z)), score=Math.round(prob*1000)/10;
+      return {probability:Math.round(prob*10000)/10000,risk_score:score,risk_band:score>=60?'High':score>=30?'Moderate':'Low',model_version:String(sim.version),
+        disclaimer:'Simulated in the browser from the champion v'+sim.version+' coefficients exported at build time; not a live API response.'};}
+    function status(kind,label,text){$('pg-status').innerHTML='<span class="status-chip '+kind+'"></span><span></span>';
+      $('pg-status').firstChild.textContent=label; $('pg-status').lastChild.textContent=text;}
+    function show(res,ms,mode){var prob=res.probability, thr=sim?sim.threshold:0.5, high=prob>=thr;
+      $('pg-pct').textContent=(prob*100).toFixed(1)+'%'; $('pg-fill').style.width=Math.max(1,prob*100)+'%'; $('pg-fill').classList.toggle('high',high);
+      var c=$('pg-class'); c.textContent=high?'High risk':'Low risk'; c.className='risk-badge '+(high?'high':'low');
+      $('pg-band').textContent=res.risk_band+' ('+res.risk_score+')'; $('pg-version').textContent='v'+res.model_version;
+      $('pg-latency').textContent=mode==='sim'?'— simulated':Math.round(ms)+' ms'; $('pg-res').textContent=JSON.stringify(res,null,2);}
+    function fallback(reason){var p=last;
+      if(!sim){status('fail','API unreachable',reason+' — no offline model was exported. Run the cURL command below in a terminal.'); $('pg-res').textContent=reason; return;}
+      status('warn','API unreachable — showing simulated v'+sim.version+' response',reason+'. Run the cURL below to call the API from a terminal.'); show(simulate(p),0,'sim');}
+    form.addEventListener('submit',function(e){e.preventDefault();
+      if(!form.reportValidity()){return;}
+      var p=payload(); last=p; refreshPreview(); var url=base.value.trim().replace(/\/+$/,'');
+      if(!/^https?:\/\//.test(url)){status('fail','Invalid URL','Enter an API base URL starting with http:// or https://.'); return;}
+      run.disabled=true; run.setAttribute('aria-busy','true'); status('info','Sending','POST '+url+'/predict …');
+      ['pg-pct','pg-band','pg-version','pg-latency','pg-class'].forEach(function(id){$(id).textContent='…';}); $('pg-class').className='risk-badge';
+      $('pg-fill').style.width='0'; $('pg-res').textContent='—';
+      var slow=setTimeout(function(){status('info','Waiting','The hosted API sleeps when idle; the first request can take up to a minute.');},4000);
+      var ctrl=window.AbortController?new AbortController():null, timer=setTimeout(function(){if(ctrl){ctrl.abort();}},70000), t0=performance.now();
+      var viaProxy=document.body.dataset.mode==='serve', target=viaProxy?'/proxy/predict?base='+encodeURIComponent(url):url+'/predict';
+      fetch(target,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(p),signal:ctrl?ctrl.signal:undefined})
+        .then(function(r){var ms=performance.now()-t0; return r.json().catch(function(){return {};}).then(function(body){
+          if(r.ok){status('pass','Live response','HTTP '+r.status+' from '+url+(viaProxy?' (via the local dashboard server)':'')+'.'); show(body,ms,'live'); return;}
+          if(body&&body.proxy_error){fallback(body.proxy_error); return;}
+          status('fail','HTTP '+r.status,(body&&body.detail&&body.detail[0]&&body.detail[0].msg)?body.detail[0].loc.slice(-1)[0]+': '+body.detail[0].msg:'The API rejected the request.');
+          $('pg-res').textContent=JSON.stringify(body,null,2);});})
+        .catch(function(err){fallback(err&&err.name==='AbortError'?'No answer within 70 s':'Request blocked or offline ('+(err&&err.message||'network error')+')');})
+        .then(function(){clearTimeout(slow); clearTimeout(timer); run.disabled=false; run.removeAttribute('aria-busy');});});
+    $('pg-copy').addEventListener('click',function(){var b=this; (navigator.clipboard?navigator.clipboard.writeText($('pg-curl').textContent):Promise.reject())
+      .then(function(){b.textContent='Copied'; setTimeout(function(){b.textContent='Copy cURL';},1500);}).catch(function(){});});
+    refreshPreview();
+  })();
+  var pb=document.getElementById('print-btn'); if(pb){pb.addEventListener('click',function(){window.print();});}
 })();
 """
 
-PHASES = {1: ("Phase 1 — development and reproducibility",
-              "Raw survey data becomes a validated, versioned training set, and seven models are compared under the same rules."),
-          2: ("Phase 2 — production and deployment",
-              "The chosen model is registered, gated on quality and served by an API that every merge redeploys and verifies."),
-          3: ("Phase 3 — monitoring, feedback and governance",
-              "Production data is watched for drift and decay; a rule starts retraining, and people decide whether a new model ships.")}
-
-
-def _evidence_link(path: str) -> str:
-    return f'<a href="{REPO_URL}/blob/main/{html.escape(path)}" target="_blank" rel="noopener">{html.escape(path)}</a>'
-
 
 def render(d: dict) -> str:
-    e = html.escape
     items = stages(d)
-    by_id = {s["id"]: s for s in items}
-
-    # header status
+    counts = {k: sum(1 for s in items if s["status"] == k) for k in (PASS, WARN, FAIL)}
+    overall = FAIL if counts[FAIL] else (WARN if counts[WARN] else PASS)
+    overall_text = f"{counts[FAIL]} failing" if counts[FAIL] else (f"Healthy · {counts[WARN]} to review" if counts[WARN] else "All stages pass")
     live = d.get("live")
     if live:
-        health = (live.get("health") or {})
-        ok = health.get("status") == "healthy"
-        state = "pass" if ok else "fail"
-        detail = ", model v" + e(str(health.get("model_version"))) if ok else ""
-        live_pill = (f'<span class="pill {state}"><span class="dot"></span>Live API '
-                     f'{e(health.get("status", "unreachable"))}{detail}</span>')
+        h = live.get("health") or {}
+        ok = h.get("status") == "healthy"
+        api_pill = (f'<span class="pill hide-sm"><span class="dot-status {"pass" if ok else "fail"}"></span>API <b>{esc(h.get("status", "unreachable"))}</b>'
+                    + (f" · v{esc(str(h.get('model_version')))}" if ok else "") + "</span>")
     else:
-        live_pill = '<span class="pill"><span class="dot"></span>Live API not checked</span>'
+        api_pill = '<span class="pill hide-sm" data-tip="Build with --live to check the live API"><span class="dot-status"></span>API not checked</span>'
+    names = {pid: (name, ic) for pid, name, ic in NAV}
+    nav = "".join(f'<div class="nav-group"><div class="nav-label">{esc(group)}</div>'
+                  + "".join(f'<a href="#{pid}" data-page="{pid}">{icon(names[pid][1])}<span>{esc(names[pid][0])}</span></a>' for pid in pids)
+                  + "</div>" for group, pids in NAV_GROUPS)
+    leads = {
+        "overview": ("Overview", "Health of the cardiometabolic risk model and its pipeline, from raw survey data to the governed release."),
+        "pipeline": ("End-to-end flow", "Every stage with its status and the evidence it is read from."),
+        "data-quality": ("Data quality", "Validation results, missing values and feature-level checks for the training data."),
+        "performance": ("Model performance", "What drove model selection: the promotion gates first, then the supporting evidence."),
+        "drift": ("Drift monitoring", "Whether production inputs still look like the training data, and what the retraining trigger decided."),
+        "experiments": ("Experiments", "Training runs tracked in MLflow, including the drift-triggered retraining."),
+        "registry": ("Model registry", "Registered versions, the champion and challenger, and the promotion review."),
+        "cicd": ("CI/CD", "Automated checks on every change and deployments to the live API."),
+        "reports": ("Reports", "Evidence files behind every number on this dashboard."),
+        "settings": ("Settings", "Appearance, data source and printing."),
+        "playground": ("API Playground", "Send a patient profile to the live prediction API and see exactly what it returns."),
+    }
+    actions = {
+        "experiments": [("Open in MLflow", "mlflow", "mlflow"), ("View on DagsHub", "dagshub_experiments", "dagshub")],
+        "registry": [("Open in MLflow", "mlflow_models", "mlflow"), ("View on DagsHub", "dagshub_models", "dagshub")],
+        "data-quality": [("View DVC / data on DagsHub", "dagshub_data", "dagshub")],
+        "playground": [("Live API docs (Swagger)", "api_docs", "docs")],
+    }
 
-    # vital numbers
-    best = (d.get("models") or [None])[0]
-    v = d.get("validation")
-    batches = {b["batch"]: b for b in d.get("batches", [])}
-    vitals = [
-        (fmt(best["roc_auc"]) if best else "—", "ROC-AUC of the champion"),
-        (fmt(best["recall"]) if best else "—", "recall: share of at-risk adults caught"),
-        (f"{v['checks'] - v['failed']}/{v['checks']}" if v else "—", "data checks passed"),
-        (f"{batches['full_production']['drifted']}/21" if "full_production" in batches else "—", "inputs drifted on 2021–23 data"),
-        ("v2 kept" if d.get("approval") else "pending", "team release decision"),
-    ]
-    vitals_html = '<div class="vitals">' + "".join(f'<div class="vital"><strong>{e(a)}</strong><span>{e(b)}</span></div>' for a, b in vitals) + "</div>"
-
-    # stage sections
-    def stage_html(s):
-        facts = "".join(f"<li>{e(str(f))}</li>" for f in s["facts"] if f)
-        ev = "".join(_evidence_link(p) for p in s["evidence"])
-        return (f'<article class="stage {s["status"]}" id="{s["id"]}"><header><h3>{e(s["name"])}</h3>'
-                f'<span class="badge {s["status"]}">{WORD[s["status"]]}</span></header>'
-                f'<div class="headline">{e(s["headline"])}</div><ul>{facts}</ul>'
-                f'<div class="evidence">Evidence {ev}</div></article>')
-
-    # panels per phase
-    models = d.get("models") or []
-    model_chart = _bar_chart([(m["model"].replace(" Classifier", ""), [float(m["roc_auc"]), float(m["recall"])], "") for m in models],
-                             [("ROC-AUC", "s-navy"), ("Recall", "s-teal")]) if models else ""
-    p1_panel = (f'<div class="panel"><h3>Seven models on the same 1,108-person test set</h3>'
-                f'<p class="sub">Logistic Regression ranks people best and catches the most at-risk adults; the Dummy baseline shows why accuracy alone misleads.</p>'
-                f'<div class="chart-scroll">{model_chart}</div>{_legend([("ROC-AUC", "s-navy"), ("Recall", "s-teal")])}</div>') if models else ""
-
-    reg = d.get("registry")
-    info, promo = d.get("model_info"), d.get("promotion")
-    if reg:
-        versions = [(f"v{r['version']}", ", ".join(r["aliases"]) or "earlier registration", f"run {r['run_id'][:8]}", "champion" in r["aliases"]) for r in reg]
-        reg_note = "Read live from the MLflow Model Registry on DagsHub."
-    else:
-        versions = []
-        if info:
-            versions.append((f"v{info['model_version']}", "champion", f"run {str(info.get('source_run_id', ''))[:8]}", True))
-        if promo and promo.get("registration"):
-            r = promo["registration"]
-            versions.append((f"v{r['version']}", r["alias"], f"run {str(r['source_run_id'])[:8]}", False))
-        reg_note = "From the saved model metadata; build with --registry to read MLflow live."
-    ver_html = "".join(f'<div class="ver{" champion" if champ else ""}"><b>{e(a)}</b><span>{e(b)}</span><span>{e(c)}</span></div>' for a, b, c, champ in versions)
-    p2_panel = (f'<div class="panel"><h3>Model versions</h3><p class="sub">{e(reg_note)} The champion alias moves only after a reviewed team decision.</p>'
-                f'<div class="version">{ver_html}</div></div>') if versions else ""
-
-    sens = {b["batch"]: b for b in (d.get("sensitivity") or {}).get("batches", [])}
-    drift_rows = []
-    pretty = {"batch_shifted": "Induced drift", "negative_control": "Negative control", "full_production": "All 2021–23 data",
-              **{f"batch_0{i}": f"Batch 0{i}" for i in range(1, 10)}}
-    for b in d.get("batches", []):
-        share = b["drifted"] / 21
-        drift_rows.append((pretty.get(b["batch"], b["batch"]), [share], " · prediction drift" if b["prediction_drift"] else ""))
-    drift_chart = _bar_chart(drift_rows, [("Inputs drifted", lambda val: "s-warn" if val >= 0.30 else "s-pass")],
-                             max_value=1.0, ticks=(0, 0.25, 0.5, 0.75, 1.0), threshold=0.30, threshold_label="30% rule",
-                             value_fmt="{:.0%}", label_w=170) if drift_rows else ""
-
-    def tag(flag):
-        return f'<span class="tag {"yes" if flag else "no"}">{"retrain" if flag else "no"}</span>'
-
-    table_rows = ""
-    for b in d.get("batches", []):
-        scen = sens.get(b["batch"], {}).get("scenarios", {})
-        cut = lambda k: tag(scen[k]["retrain_needed"]) if k in scen else "—"  # noqa: E731
-        table_rows += (f"<tr><td>{e(pretty.get(b['batch'], b['batch']))}</td><td class='num'>{b['n']:,}</td><td class='num'>{b['drifted']}/21</td>"
-                       f"<td>{'yes' if b['prediction_drift'] else 'no'}</td><td class='num'>{fmt(b['roc_auc'])}</td><td class='num'>{fmt(b['recall'])}</td>"
-                       f"<td>{tag(b['retrain_needed'])}</td><td>{cut('0.40')}</td><td>{cut('0.50')}</td></tr>")
-    demo = d.get("drift_demo")
-    demo_html = ""
-    if demo:
-        demo_rows = "".join(f"<tr><td>{e(r['scenario'].replace('_', ' ').capitalize())}</td><td class='num'>{r['drifted_features']}/21</td>"
-                            f"<td>{'yes' if r['prediction_drift'] else 'no'}</td><td>{tag(r['retrain_needed'])}</td><td>{e(r['monitored_input'])}</td></tr>" for r in demo)
-        demo_html = (f'<div class="panel"><h3>Latest induced-drift demo</h3><p class="sub">From <code>python -m scripts.drift_demo</code>: '
-                     f'same-population traffic against a deliberately shifted batch.</p><div class="table-wrap"><table><tr><th>Scenario</th><th class="num">Inputs drifted</th>'
-                     f'<th>Prediction drift</th><th>Trigger</th><th>Checked on</th></tr>{demo_rows}</table></div></div>')
-    snapshot = d.get("grafana_snapshot")
-    grafana_html = (f'<div class="panel"><h3>Live service dashboard (Grafana)</h3><p class="sub">Requests, errors, latency, risk bands and the serving model, '
-                    f'from the Docker Compose stack. Open it live at <a href="http://localhost:3000">localhost:3000</a> while the stack runs.</p>'
-                    f'<figure><img src="{snapshot}" alt="Grafana dashboard with simulated production traffic" loading="lazy">'
-                    f'<figcaption>Snapshot from the monitoring rehearsal (reports/phase3/screenshots).</figcaption></figure></div>') if snapshot else ""
-    p3_panels = ""
-    if drift_rows:
-        p3_panels += (f'<div class="panel"><h3>Input drift by batch</h3><p class="sub">Share of the 21 model inputs whose distribution moved away from the training data. '
-                      f'The trigger requests retraining at 30% or more.</p><div class="chart-scroll">{drift_chart}</div></div>'
-                      f'<div class="panel"><h3>Retraining decisions</h3><p class="sub">The live rule uses 30%; the 40% and 50% columns are the team\'s sensitivity review.</p>'
-                      f'<div class="table-wrap"><table><tr><th>Data</th><th class="num">Rows</th><th class="num">Drifted</th><th>Prediction drift</th>'
-                      f'<th class="num">ROC-AUC</th><th class="num">Recall</th><th>At 30%</th><th>At 40%</th><th>At 50%</th></tr>{table_rows}</table></div></div>')
-    p3_panels += demo_html + grafana_html
-
-    panels = {1: p1_panel, 2: p2_panel, 3: p3_panels}
-    sections = ""
-    for phase, (title, lede) in PHASES.items():
-        cards = "".join(stage_html(s) for s in items if s["phase"] == phase)
-        sections += f'<section class="phase" aria-labelledby="p{phase}"><h2 id="p{phase}">{e(title)}</h2><p class="lede">{e(lede)}</p><div class="stages">{cards}</div>{panels[phase]}</section>'
-
-    links = [(f"{LIVE_API}/docs", "Live API"), (f"{LIVE_API}/model-info", "Running model"), (f"{REPO_URL}/actions", "CI/CD runs"),
-             (f"{MLFLOW_UI}/#/models/{MODEL_NAME}", "Model registry"), ("http://localhost:3000", "Grafana (local)"),
-             ("http://localhost:9090/targets", "Prometheus (local)"), (f"{REPO_URL}/blob/main/docs/governance.md", "Governance"),
-             (f"{REPO_URL}/blob/main/docs/model_card.md", "Model card")]
-    links_html = '<nav class="links" aria-label="Related pages">' + "".join(f'<a href="{u}" target="_blank" rel="noopener">{e(t)}</a>' for u, t in links) + "</nav>"
-    keyline = '<div class="key">' + "".join(
-        f'<span><b style="background:var(--{c})">{SYMBOL[s]}</b>{WORD[s]}</span>' for s, c in
-        ((PASS, "pass"), (WARN, "warn"), (FAIL, "fail"), (INFO, "info"), (MISSING, "missing"))) + "</div>"
-
-    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>MediSentinel pipeline health</title>
+    def head_actions(pid):
+        acts = actions.get(pid)
+        if not acts:
+            return ""
+        return '<div class="head-actions">' + "".join(
+            f'<a class="btn link-btn" href="{esc(LINKS[k])}" target="_blank" rel="noopener">{icon(ic, 16)}<span>{esc(t)}</span>{icon("external", 13)}</a>'
+            for t, k, ic in acts) + "</div>"
+    stack = [("DagsHub", "Repo & DVC data", "dagshub", "dagshub"), ("MLflow UI", "Experiments & registry", "mlflow", "mlflow"),
+             ("Live API docs", "Swagger /docs", "api_docs", "docs"), ("Grafana", "Local · port 3000", "grafana", "grafana"),
+             ("GitHub", "Repository", "repo", "github")]
+    stack_html = "".join(f'<a class="stack-link" href="{esc(LINKS[k])}" target="_blank" rel="noopener" title="{esc(LINKS[k])}">{icon(ic, 15)}'
+                         f'<span><strong>{esc(t)}</strong><small>{esc(sub)}</small></span>{icon("external", 12)}</a>' for t, sub, k, ic in stack)
+    bodies = {"overview": page_overview(d, items), "pipeline": page_pipeline(d, items), "data-quality": page_data_quality(d),
+              "performance": page_performance(d), "drift": page_drift(d), "experiments": page_experiments(d), "registry": page_registry(d),
+              "cicd": page_cicd(d), "reports": page_reports(d), "settings": page_settings(d), "playground": page_playground(d)}
+    order = [pid for _, pids in NAV_GROUPS for pid in pids]
+    pages = "".join(f'<section class="page" id="page-{pid}" aria-labelledby="h-{pid}"><div class="page-head"><div><h2 id="h-{pid}">{esc(leads[pid][0])}</h2>'
+                    f'<p>{esc(leads[pid][1])}</p></div>{head_actions(pid)}</div>{bodies[pid]}</section>' for pid in order)
+    built_iso = datetime.now(timezone.utc).isoformat() if d.get("generated") else ""
+    cmd = "python -m scripts.build_pipeline_dashboard --live --registry --serve"
+    commit = esc(d["commit"])
+    return f"""<!doctype html><html lang="en" data-theme="light"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Overview · MediSentinel MLOps</title>
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
-<style>{CSS}</style></head><body>
-<header class="top"><div class="wrap"><div class="brand"><h1>MediSentinel pipeline health</h1>
-<p>Every stage of the cardiometabolic risk model, from raw survey data to the governed release. Built {e(d['generated'])} from commit {e(d['commit'])}.</p></div>
-<div class="status-box">{live_pill}<a href="{REPO_URL}/actions"><img alt="CI status" src="{REPO_URL}/actions/workflows/ci.yml/badge.svg" height="20"></a>
-<a href="{REPO_URL}/actions"><img alt="CD status" src="{REPO_URL}/actions/workflows/cd.yml/badge.svg" height="20"></a>
-<button class="toggle" id="theme" type="button">Dark mode</button></div></div></header>
-<main class="wrap">
-<div class="hero"><h2>Pipeline at a glance — select a stage to jump to its evidence</h2><div class="strip-scroll">{_pipeline_strip(items)}</div>{keyline}</div>
-{vitals_html}{links_html}
-{sections}
-<footer>Generated by <a href="{REPO_URL}/blob/main/scripts/build_pipeline_dashboard.py">scripts/build_pipeline_dashboard.py</a>. Each number is read from the evidence file linked on its stage.
-Amber means the pipeline reported something on purpose, such as detected drift or the young-adult recall warning. Awareness and education tool only, not a medical diagnosis.</footer>
-</main><script>{JS}</script></body></html>"""
+<link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>{CSS}</style></head>
+<body data-mode="{esc(d.get('mode', 'file'))}" data-built="{esc(built_iso)}">
+<div class="app"><aside class="sidebar" aria-label="Main navigation">
+<div class="brand"><span class="brand-mark">{icon('logo', 18)}</span><div><strong>MediSentinel</strong><small>MLOps observability</small></div></div>
+<nav class="nav">{nav}</nav>
+<div class="side-foot"><span class="mono">cardiometabolic-risk-model</span><br>commit <code>{commit}</code>
+<div class="nav-label stack-label">MLOps stack</div><div class="stack">{stack_html}</div></div>
+</aside><div class="backdrop"></div>
+<div class="main"><div class="chrome"><header class="topbar">
+<button class="btn menu-btn" id="menu" type="button" aria-label="Open navigation">{icon('menu')}</button>
+<div class="crumbs"><span>MediSentinel</span><span>/</span><h1 id="page-title">Overview</h1></div>
+<div class="top-right"><span class="pill"><span class="dot-status {overall}"></span>Pipeline <b>{esc(overall_text)}</b></span>{api_pill}
+<span class="pill hide-sm" data-tip="Built {esc(d['generated'])} from commit {commit}">Updated <b id="ago" class="mono">{esc(d['generated'])}</b></span>
+<button class="btn" id="theme-toggle" type="button" aria-pressed="false"><span>Dark</span></button>
+<button class="btn" id="refresh" type="button">{icon('refresh', 16)}<span>Refresh</span></button></div></header>
+{stepper(d, items)}</div>
+<main class="content">{pages}<p class="page-foot">Generated by scripts/build_pipeline_dashboard.py from commit <code>{commit}</code> on <span class="mono">{esc(d['generated'])}</span>. Awareness and education tool, not a medical diagnosis.</p></main></div></div>
+<div id="tooltip" role="tooltip"></div>
+<div class="toast" id="toast" role="status"><strong>Refresh the data</strong><p>This is a static file. Rebuild it from the repository root, or run it with --serve so this button rebuilds it.</p>
+<pre>{esc(cmd)}</pre><div style="display:flex;gap:8px;margin-top:10px"><button class="btn" id="copy-cmd" type="button">Copy command</button><button class="btn" id="toast-close" type="button">Close</button></div></div>
+<script>{JS}</script></body></html>"""
+
+
+def serve(args) -> int:
+    """Local server: GET / renders the page; POST /rebuild re-reads evidence (and live sources if enabled)."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    state = {"page": None}
+
+    def build():
+        data = collect(args.root, live=args.live, registry=args.registry, api_url=args.api_url.rstrip("/"))
+        data["mode"] = "serve"
+        state["page"] = render(data).encode("utf-8")
+
+    build()
+
+    class Handler(BaseHTTPRequestHandler):
+        def _send(self, code, body=b"", ctype="text/html; charset=utf-8"):
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):  # noqa: N802
+            if self.path.split("?")[0] in ("/", "/index.html"):
+                self._send(200, state["page"])
+            else:
+                self._send(404, b"Not found", "text/plain")
+
+        def do_POST(self):  # noqa: N802
+            if self.path.startswith("/proxy/predict"):
+                return self._proxy()
+            if self.path == "/rebuild":
+                try:
+                    build()
+                    self._send(204)
+                except Exception as exc:  # report, never crash the server
+                    self._send(500, str(exc).encode("utf-8"), "text/plain")
+            else:
+                self._send(404, b"Not found", "text/plain")
+
+        def _proxy(self):
+            """Forward the playground's request to an allowed API, so the browser avoids CORS."""
+            base = (urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("base") or [""])[0].rstrip("/")
+            target = urllib.parse.urlparse(base)
+            allowed = {LINKS["api"].rstrip("/"), args.api_url.rstrip("/"), LIVE_API}
+            if target.scheme not in ("http", "https") or not (base in allowed or target.hostname in ("localhost", "127.0.0.1")):
+                return self._send(403, json.dumps({"proxy_error": f"{base or 'empty URL'} is not an allowed API"}).encode(), "application/json")
+            body = self.rfile.read(min(int(self.headers.get("Content-Length") or 0), 20000))
+            req = urllib.request.Request(base + "/predict", data=body, method="POST",
+                                         headers={"Content-Type": "application/json", "User-Agent": "medisentinel-dashboard"})
+            try:
+                with urllib.request.urlopen(req, timeout=75) as r:
+                    self._send(r.status, r.read(), "application/json")
+            except urllib.error.HTTPError as exc:
+                self._send(exc.code, exc.read(), "application/json")
+            except Exception as exc:  # unreachable API: the page falls back to the simulation
+                reason = getattr(exc, "reason", exc)
+                text = "connection refused" if "10061" in str(reason) or "refused" in str(reason).lower() else str(reason)
+                self._send(502, json.dumps({"proxy_error": f"{base} is not reachable ({text})"}).encode(), "application/json")
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    print(f"Dashboard at http://127.0.0.1:{args.port}  (Refresh rebuilds; Ctrl+C to stop)")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--root", type=Path, default=ROOT, help="repository root to read evidence from")
     parser.add_argument("--out", type=Path, default=ROOT / "reports/pipeline_dashboard")
-    parser.add_argument("--live", action="store_true", help="query the live API /health and /model-info")
-    parser.add_argument("--registry", action="store_true", help="read registered versions from DagsHub MLflow")
+    parser.add_argument("--live", action="store_true", help="query the live API and recent GitHub Actions runs")
+    parser.add_argument("--registry", action="store_true", help="read registered versions and runs from DagsHub MLflow")
     parser.add_argument("--api-url", default=LIVE_API)
+    parser.add_argument("--serve", action="store_true", help="serve on localhost so the Refresh button rebuilds the data")
+    parser.add_argument("--port", type=int, default=8050)
     args = parser.parse_args(argv)
+    if args.serve:
+        return serve(args)
     data = collect(args.root, live=args.live, registry=args.registry, api_url=args.api_url.rstrip("/"))
     args.out.mkdir(parents=True, exist_ok=True)
     target = args.out / "index.html"
