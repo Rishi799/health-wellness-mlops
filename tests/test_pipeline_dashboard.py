@@ -76,3 +76,36 @@ def test_unreachable_live_api_shows_failure(monkeypatch):
     monkeypatch.setattr(dash, "fetch_json", lambda url, timeout=60: None)
     stages = {s["id"]: s for s in dash.stages(dash.collect(dash.ROOT, live=True))}
     assert stages["deployment"]["status"] == dash.FAIL
+
+
+def test_playground_page_and_tool_links_are_rendered():
+    page = dash.render(dash.collect(dash.ROOT))
+    assert 'id="page-playground"' in page and 'href="#playground"' in page
+    for key in ("low", "high", "young"):
+        assert f'data-preset="{key}"' in page
+    for key in ("dagshub", "mlflow", "api_docs", "grafana", "repo", "dagshub_data", "mlflow_models"):
+        assert f'href="{dash.LINKS[key]}"' in page
+
+
+def test_offline_simulator_matches_the_served_model():
+    import pytest
+    sim = dash.export_simulator(dash.ROOT)
+    if sim is None:
+        pytest.skip("models/model.skops not available (dvc pull not run)")
+    from src.api.predictor import Predictor
+    from src.api.schemas import PredictionInput
+    predictor = Predictor()
+    predictor.load()
+    assert sim["version"] == predictor.model_version
+    for preset in dash.PLAYGROUND_PRESETS.values():
+        live = predictor.predict(PredictionInput(**preset["values"])).probability
+        z = sim["intercept"]
+        coef = iter(sim["coef"])
+        for f in sim["numeric"]:
+            v = preset["values"].get(f["name"], f["median"])
+            z += next(coef) * ((v - f["mean"]) / f["scale"])
+        for f in sim["categorical"]:
+            v = preset["values"].get(f["name"], f["fill"])
+            for c in f["categories"]:
+                z += next(coef) * (1.0 if str(c) == str(v) or c == v else 0.0)
+        assert abs(1 / (1 + __import__("math").exp(-z)) - live) < 1e-4
