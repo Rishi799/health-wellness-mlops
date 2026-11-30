@@ -243,3 +243,28 @@ def test_v3_release_is_reflected_on_the_dashboard():
     assert "Released: v3 serves since 1 Dec 2026; v2 kept for rollback" in page
     assert "Team decision: keep v2 as champion" not in page
     assert "champion stays v2" not in page
+
+
+def _governance_root(tmp_path, pending):
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "governance.md").write_text(
+        "## Release decision — challenger v3\n\n**Approved by:** A, B, C and D on 28 November 2026.\n\n"
+        "## Release decision — v3 released, 1 December 2026\n\n"
+        "**Approved by:** A and C on 1 December 2026.\n\n"
+        f"**Pending confirmation:** {pending}\n\n## Trigger threshold review\n", encoding="utf-8")
+    return tmp_path
+
+
+def test_v3_release_waits_for_pending_confirmations(tmp_path):
+    data = dash.collect(_governance_root(tmp_path, "B and D."))
+    stage = next(s for s in dash.stages(data) if s["id"] == "governance")
+    assert data["v3_release"]["pending"] and stage["status"] == dash.WARN
+    assert "Awaiting confirmation: B and D" in stage["facts"]
+
+
+def test_v3_release_is_approved_when_nothing_is_pending(tmp_path):
+    data = dash.collect(_governance_root(tmp_path, "`none`."))
+    stage = next(s for s in dash.stages(data) if s["id"] == "governance")
+    assert not data["v3_release"]["pending"] and stage["status"] == dash.PASS
+    assert stage["headline"] == "v3 release approved by the team"

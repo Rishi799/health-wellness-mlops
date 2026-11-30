@@ -171,16 +171,27 @@ aliases are `champion` → 3, `rollback` → 2 and `challenger` → 3.
 (commit `fb3ceea`). The procedure is in
 [render-deployment.md](render-deployment.md#6-promote-model-v3-and-retain-v2-for-rollback).
 
-**Team rationale and approvals — to be completed by the team.** PR #60 records
-no GitHub review approval and does not state why the 28 November decision was
-reversed. The handbook requires an explicit, recorded team decision for a model
-replacement. Before this release is presented as approved, add:
+**Decision recorded:** 1 December 2026.
 
-- **Reason for releasing v3:** _to be written by the team_
-- **Approved by (names and date):** _to be confirmed_
-- **Accepted trade-offs:** the lower original-holdout recall and the unresolved young-adult gap.
+**Reason for releasing v3:** the live service now scores people like the later
+2021–23 survey population. On that population's holdout, v3 ranks better
+(ROC-AUC 0.8457 vs 0.8401), raises fewer false alarms (precision 0.5056 vs
+0.4930) and is better calibrated (Brier 0.1658 vs 0.1723) at equal recall
+(0.8191). All hard quality-gate rules pass. The first review's concern still
+stands, so it is accepted explicitly rather than ignored.
 
-Do not present the placeholders above as completed approval.
+**Accepted trade-offs:** about 2 points lower recall on the original 2017–18
+population (0.8062 vs 0.8270, 6 more of 289 at-risk adults missed), and the
+unresolved young-adult gap (3/14 later holdout, 3/17 original; issue #25).
+Version 2 stays ready for immediate rollback.
+
+**Approved by:** Rishi Agarwal (P1, release coordinator), Rishabh (P2), Rhea Parthiban (P3, model quality owner) and Niranjan (P4) on 1 December 2026.
+
+**Pending confirmation:** none.
+
+Rishi and Rhea approved first; Rishabh and Niranjan confirmed the same day.
+The pipeline dashboard reads the **Approved by** and **Pending confirmation**
+lines.
 
 ## Trigger threshold review
 

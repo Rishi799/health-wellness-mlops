@@ -332,7 +332,17 @@ def collect(root: Path, live: bool = False, registry: bool = False, api_url: str
     data["approval"] = " ".join(match.group(1).split()) if match else None
     data["governance_doc"] = bool(governance)
     release = re.search(r"## Release decision — v3 released.*?(?=\n## )", governance, re.S)
-    data["v3_release"] = {"pending": "_to be confirmed_" in release.group(0)} if release else None
+    data["v3_release"] = None
+    if release:
+        text = release.group(0)
+        approved = re.search(r"\*\*Approved by:\*\*\s*(.+?)(?:\n\s*\n|\Z)", text, re.S)
+        waiting = re.search(r"\*\*Pending confirmation:\*\*\s*(.+?)(?:\n\s*\n|\Z)", text, re.S)
+        waiting_text = " ".join(waiting.group(1).split()).strip("`. ") if waiting else ""
+        data["v3_release"] = {
+            "approved": " ".join(approved.group(1).split()) if approved else None,
+            "waiting": None if waiting_text.lower() in ("", "none") else waiting_text,
+        }
+        data["v3_release"]["pending"] = not data["v3_release"]["approved"] or bool(data["v3_release"]["waiting"])
     data["model_card"] = bool(read_text(root, "docs/model_card.md"))
     data["ci_monitoring"] = "monitor_batch" in read_text(root, ".github/workflows/ci.yml")
     data["cd_workflow"] = bool(read_text(root, ".github/workflows/cd.yml"))
@@ -475,12 +485,10 @@ def stages(d: dict) -> list[dict]:
                 "evidence": ["reports/retraining/comparison.json", "reports/retraining/promotion_decision.json"]})
     out.append({"id": "governance", "name": "Governance", "short": "Governance", "phase": 3,
                 "status": (WARN if (d.get("v3_release") or {}).get("pending") else PASS) if d.get("approval") else (WARN if d.get("governance_doc") else MISSING),
-                "headline": ("v3 release: approvals to record" if (d.get("v3_release") or {}).get("pending") else
-                             ("v3 release recorded" if d.get("v3_release") else "Release decision approved by the team")) if d.get("approval")
+                "headline": (_v3_headline(d.get("v3_release")) if d.get("v3_release") else "Release decision approved by the team") if d.get("approval")
                             else ("Approval pending" if d.get("governance_doc") else "not available"),
                 "facts": ([f"First review (keep v2) approved by {d['approval']}"] if d.get("approval") else []) +
-                         (["v3 released on 1 Dec 2026; reason and approvals to be added in governance.md"]
-                          if (d.get("v3_release") or {}).get("pending") else []) +
+                         _v3_facts(d.get("v3_release")) +
                          ["Model card, Fairlearn subgroup review and SHAP explanations",
                           "A person approves every model change in a reviewed pull request"],
                 "evidence": ["docs/governance.md", "docs/model_card.md"]})
@@ -756,6 +764,22 @@ def live_service_card(d) -> str:
              '<small id="lv-spark-note">Response-time history appears here while this page is open.</small></div>')
     return card("Live service", f'<div class="kpi-grid kpi-4">{tiles}</div>{spark}',
                 "Polled from your browser every 30 s · CI runs every 2 min. Pauses while the tab is hidden.", extra_class="live-card")
+
+
+def _v3_headline(rel: dict) -> str:
+    if not rel.get("approved"):
+        return "v3 release: approvals to record"
+    return "v3 release approved; confirmations pending" if rel.get("waiting") else "v3 release approved by the team"
+
+
+def _v3_facts(rel) -> list[str]:
+    if not rel:
+        return []
+    facts = [f"v3 release (1 Dec 2026) approved by {rel['approved']}" if rel.get("approved")
+             else "v3 released on 1 Dec 2026; approvals not yet recorded in governance.md"]
+    if rel.get("waiting"):
+        facts.append(f"Awaiting confirmation: {rel['waiting']}")
+    return facts
 
 
 def page_overview(d, items):
@@ -1379,7 +1403,7 @@ def page_registry(d):
         if served_version(d) == "3":
             pending = (d.get("v3_release") or {}).get("pending")
             decision = (f'<div class="decision{" pending" if pending else ""}"><strong>Released: v3 serves since 1 Dec 2026; v2 kept for rollback</strong>'
-                        f'<span>{esc(first)}.</span><span>{"v3 release reason and approvals: to be recorded in governance.md." if pending else "v3 release recorded in governance.md."}</span></div>')
+                        f'<span>{esc(first)}.</span><span>{esc(" ".join(_v3_facts(d.get("v3_release"))))}.</span></div>')
         elif d.get("approval"):
             decision = f'<div class="decision"><strong>Team decision: keep v2 as champion</strong><span>{esc(d["approval"])}</span></div>'
         else:
@@ -1531,11 +1555,12 @@ def page_playground(d):
 <span class="gauge-fill" id="pg-fill"></span><span class="gauge-thr" title="Decision threshold 0.50"></span></div>
 <div class="gauge-scale mono"><span>0</span><span>30 · Moderate</span><span>50 · threshold</span><span>60 · High</span><span>100</span></div></div>
 <dl class="pg-facts">
-<div><dt>Risk class</dt><dd><span class="risk-badge" id="pg-class">—</span></dd></div>
-<div><dt>API risk band</dt><dd id="pg-band" class="mono">—</dd></div>
+<div><dt>Risk level (API band)</dt><dd><span class="risk-badge" id="pg-class">—</span></dd></div>
+<div><dt>Risk score</dt><dd id="pg-band" class="mono">—</dd></div>
+<div><dt>Model decision (threshold 0.50)</dt><dd id="pg-decision" class="mono">—</dd></div>
 <div><dt>Model version</dt><dd id="pg-version" class="mono">—</dd></div>
 <div><dt>Response latency</dt><dd id="pg-latency" class="mono">—</dd></div></dl>
-<p class="note" id="pg-explain">Risk class uses the model's decision threshold (0.50); the API's three bands are Low &lt; 30, Moderate 30–59, High ≥ 60.</p>
+<p class="note" id="pg-explain">Risk level is the band the API returns: Low below 30, Moderate 30–59, High 60 and above. The model decision is separate: it flags a profile at probability 0.50 or more, the cut used for recall and precision, so a Moderate score of 50–59 is also flagged.</p>
 <details class="raw"><summary>Raw JSON request &amp; response</summary>
 <div class="raw-grid"><div><div class="raw-label">Request</div><pre class="cmd" id="pg-req">{{}}</pre></div>
 <div><div class="raw-label">Response</div><pre class="cmd" id="pg-res">—</pre></div></div></details>
@@ -1789,14 +1814,14 @@ figure{margin:0}figure img{width:100%;border-radius:6px;border:1px solid var(--l
 .gauge-track{position:relative;height:14px;border-radius:99px;overflow:hidden;display:flex;margin-top:8px;background:var(--line-2)}
 .gauge-zone{height:100%;opacity:.35}.gauge-zone.low{width:30%;background:var(--slate3)}.gauge-zone.mod{width:30%;background:var(--warn-bg)}.gauge-zone.high{width:40%;background:var(--crit-bg)}
 .gauge-fill{position:absolute;left:0;top:0;bottom:0;width:0;background:var(--accent);border-radius:99px;transition:width .5s ease}
-.gauge-fill.high{background:var(--crit)}
+.gauge-fill.high{background:var(--crit)}.gauge-fill.mod{background:var(--warn)}
 .gauge-thr{position:absolute;left:50%;top:-2px;bottom:-2px;width:2px;background:var(--ink)}
 .gauge-scale{position:relative;height:16px;font-size:10.5px;color:var(--ink-3);margin-top:4px}
 .gauge-scale span{position:absolute;transform:translateX(-50%);white-space:nowrap}.gauge-scale span:nth-child(1){left:0;transform:none}
 .gauge-scale span:nth-child(2){left:30%}.gauge-scale span:nth-child(3){left:50%;top:0;display:none}.gauge-scale span:nth-child(4){left:60%}.gauge-scale span:nth-child(5){right:0;left:auto;transform:none}
 .pg-facts{display:grid;grid-template-columns:1fr 1fr;gap:12px 18px;margin:18px 0 6px}.pg-facts dt{font-size:12px;color:var(--ink-3)}.pg-facts dd{margin:3px 0 0;font-size:16px;font-weight:600}
 .risk-badge{display:inline-block;border-radius:5px;padding:2px 9px;font-size:13.5px;font-weight:700;background:var(--info-bg);color:var(--slate)}
-.risk-badge.high{background:var(--crit-bg);color:var(--crit)}.risk-badge.low{background:var(--pass-bg);color:var(--pass)}
+.risk-badge.high{background:var(--crit-bg);color:var(--crit)}.risk-badge.low{background:var(--pass-bg);color:var(--pass)}.risk-badge.mod{background:var(--warn-bg);color:var(--warn)}
 .raw{margin:14px 0 10px;border-top:1px solid var(--line-2);padding-top:10px}.raw summary{cursor:pointer;font-weight:600;font-size:13px;color:var(--ink-2)}
 .raw-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:10px}.raw-label{font-size:11.5px;font-weight:700;color:var(--ink-3);text-transform:uppercase;letter-spacing:.05em;display:block;margin-bottom:4px}
 .raw pre{max-height:260px;overflow:auto;font-size:11.5px}
@@ -1921,9 +1946,10 @@ JS = r"""
     function status(kind,label,text){$('pg-status').innerHTML='<span class="status-chip '+kind+'"></span><span></span>';
       $('pg-status').firstChild.textContent=label; $('pg-status').lastChild.textContent=text;}
     function show(res,ms,mode){var prob=res.probability, thr=sim?sim.threshold:0.5, high=prob>=thr;
-      $('pg-pct').textContent=(prob*100).toFixed(1)+'%'; $('pg-fill').style.width=Math.max(1,prob*100)+'%'; $('pg-fill').classList.toggle('high',high);
-      var c=$('pg-class'); c.textContent=high?'High risk':'Low risk'; c.className='risk-badge '+(high?'high':'low');
-      $('pg-band').textContent=res.risk_band+' ('+res.risk_score+')'; $('pg-version').textContent='v'+res.model_version;
+      $('pg-pct').textContent=(prob*100).toFixed(1)+'%'; $('pg-fill').style.width=Math.max(1,prob*100)+'%'; var band=String(res.risk_band||''), level=band==='High'?'high':band==='Moderate'?'mod':'low';
+      $('pg-fill').classList.toggle('high',level==='high'); $('pg-fill').classList.toggle('mod',level==='mod');
+      var c=$('pg-class'); c.textContent=(band||'—')+' risk'; c.className='risk-badge '+level;
+      $('pg-band').textContent=res.risk_score+' / 100'; $('pg-decision').textContent=high?'Flagged (≥ 0.50)':'Not flagged (< 0.50)'; $('pg-version').textContent='v'+res.model_version;
       $('pg-latency').textContent=mode==='sim'?'— simulated':Math.round(ms)+' ms'; $('pg-res').textContent=JSON.stringify(res,null,2);}
     function fallback(reason){var p=last;
       if(!sim){status('fail','API unreachable',reason+' — no offline model was exported. Run the cURL command below in a terminal.'); $('pg-res').textContent=reason; return;}
@@ -1933,7 +1959,7 @@ JS = r"""
       var p=payload(); last=p; refreshPreview(); var url=base.value.trim().replace(/\/+$/,'');
       if(!/^https?:\/\//.test(url)){status('fail','Invalid URL','Enter an API base URL starting with http:// or https://.'); return;}
       run.disabled=true; run.setAttribute('aria-busy','true'); status('info','Sending','POST '+url+'/predict …');
-      ['pg-pct','pg-band','pg-version','pg-latency','pg-class'].forEach(function(id){$(id).textContent='…';}); $('pg-class').className='risk-badge';
+      ['pg-pct','pg-band','pg-version','pg-latency','pg-class','pg-decision'].forEach(function(id){$(id).textContent='…';}); $('pg-class').className='risk-badge';
       $('pg-fill').style.width='0'; $('pg-res').textContent='—';
       var slow=setTimeout(function(){status('info','Waiting','The hosted API sleeps when idle; the first request can take up to a minute.');},4000);
       var ctrl=window.AbortController?new AbortController():null, timer=setTimeout(function(){if(ctrl){ctrl.abort();}},70000), t0=performance.now();
