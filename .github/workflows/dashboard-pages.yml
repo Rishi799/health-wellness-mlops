@@ -57,6 +57,8 @@ jobs:
           dvc pull models/model.skops.dvc
 
       - name: Build the dashboard with live API, CI and MLflow data
+        env:
+          GRAFANA_PUBLIC_URL: ${{ vars.GRAFANA_PUBLIC_URL }}
         run: python -m scripts.build_pipeline_dashboard --live --registry --out site
 
       - uses: actions/configure-pages@v5

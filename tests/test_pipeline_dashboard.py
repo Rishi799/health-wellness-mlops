@@ -7,6 +7,8 @@ All tests are offline: they read the evidence files committed in the repository
 import json
 import re
 
+import pytest
+
 from scripts import build_pipeline_dashboard as dash
 
 STAGE_IDS = ["data", "validation", "training", "registry", "quality", "cicd", "deployment",
@@ -109,3 +111,95 @@ def test_offline_simulator_matches_the_served_model():
             for c in f["categories"]:
                 z += next(coef) * (1.0 if str(c) == str(v) or c == v else 0.0)
         assert abs(1 / (1 + __import__("math").exp(-z)) - live) < 1e-4
+
+
+def _extract_grafana_card(page: str) -> str:
+    match = re.search(
+        r'<section class="card "[^>]*><div class="card-head"><h3>Live service metrics \(Grafana\)</h3>.*?</section>',
+        page,
+        re.DOTALL,
+    )
+    assert match is not None, "Grafana card was not rendered"
+    return match.group(0)
+
+
+def test_grafana_public_url_renders_card_and_sidebar_link(monkeypatch, tmp_path):
+    public_url = "https://example.grafana.net/public-dashboards/abc123"
+    monkeypatch.setenv("GRAFANA_PUBLIC_URL", public_url)
+    assert dash.main(["--out", str(tmp_path)]) == 0
+    page = (tmp_path / "index.html").read_text(encoding="utf-8")
+
+    card_html = _extract_grafana_card(page)
+    assert f'href="{public_url}"' in card_html
+    assert "data:image/jpeg;base64," in card_html
+
+    sidebar_match = re.search(
+        r'<a class="stack-link"[^>]*href="([^"]+)"[^>]*>(?:(?!</a>).)*?<strong>Grafana</strong><small>([^<]+)</small>',
+        page,
+        re.DOTALL,
+    )
+    assert sidebar_match is not None
+    assert sidebar_match.group(1) == public_url
+    assert sidebar_match.group(2) == "Grafana Cloud · live"
+
+
+def test_grafana_public_url_renders_card_without_snapshot(monkeypatch, tmp_path):
+    empty_root = tmp_path / "empty"
+    empty_root.mkdir()
+    public_url = "https://example.grafana.net/public-dashboards/no-snapshot"
+    monkeypatch.setenv("GRAFANA_PUBLIC_URL", f"  {public_url}  ")
+
+    data = dash.collect(empty_root)
+    assert data["grafana_snapshot"] is None
+    page = dash.render(data)
+
+    card_html = _extract_grafana_card(page)
+    assert f'href="{public_url}"' in card_html
+    assert "<img " not in card_html
+    assert f'<a class="stack-link" href="{public_url}"' in page
+
+    # Also verify when drift reports are present but the snapshot is unavailable.
+    drift_data = dash.collect(dash.ROOT)
+    drift_data["grafana_snapshot"] = None
+    drift_page = dash.render(drift_data)
+    drift_card_html = _extract_grafana_card(drift_page)
+    assert f'href="{public_url}"' in drift_card_html
+    assert "<img " not in drift_card_html
+
+
+@pytest.mark.parametrize("env_value", [None, "", "   "])
+def test_grafana_missing_or_empty_preserves_existing_behavior(monkeypatch, tmp_path, env_value):
+    monkeypatch.delenv("MS_LINK_GRAFANA", raising=False)
+    if env_value is None:
+        monkeypatch.delenv("GRAFANA_PUBLIC_URL", raising=False)
+    else:
+        monkeypatch.setenv("GRAFANA_PUBLIC_URL", env_value)
+
+    page = dash.render(dash.collect(dash.ROOT))
+    card_html = _extract_grafana_card(page)
+    assert "Prometheus metrics from the Docker Compose stack; open http://localhost:3000 while it runs." in card_html
+    assert "data:image/jpeg;base64," in card_html
+    assert "Grafana Cloud" not in card_html
+    assert f'<a class="stack-link" href="{dash.DEFAULT_GRAFANA_URL}"' in page
+
+    empty_root = tmp_path / "empty"
+    empty_root.mkdir()
+    empty_page = dash.render(dash.collect(empty_root))
+    assert "Live service metrics (Grafana)" not in empty_page
+
+
+def test_grafana_sidebar_preserves_ms_link_grafana_fallback(monkeypatch):
+    fallback_url = "http://192.168.1.20:3000"
+    monkeypatch.delenv("GRAFANA_PUBLIC_URL", raising=False)
+    monkeypatch.setenv("MS_LINK_GRAFANA", fallback_url)
+
+    page = dash.render(dash.collect(dash.ROOT))
+    assert f'<a class="stack-link" href="{fallback_url}"' in page
+    assert "Local · port 3000" in page
+
+
+def test_grafana_public_url_rejects_non_http_scheme(monkeypatch):
+    monkeypatch.setenv("GRAFANA_PUBLIC_URL", "javascript:alert(1)")
+    assert dash.grafana_public_url() is None
+    page = dash.render(dash.collect(dash.ROOT))
+    assert "javascript:alert(1)" not in page
