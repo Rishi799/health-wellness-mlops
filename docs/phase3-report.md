@@ -4,6 +4,12 @@
 **Phase 3:** Monitoring, Feedback & Governance · **Team:** Rishi Agarwal (P1),
 Rishabh (P2), Rhea Parthiban (P3), Niranjan (P4)
 
+> **Update, 1 December 2026:** challenger version 3 has since been released as the served
+> champion ([PR #60](https://github.com/Rishi799/health-wellness-mlops/pull/60), service commit `e8e7142`),
+> with version 2 kept as the rollback image and `rollback` alias. This report describes
+> the review as it stood on 28 November; see
+> [governance.md](governance.md#release-decision--v3-released-1-december-2026) for the release record.
+
 ## Introduction (Rishi)
 
 Phase 2 put the champion model (Logistic Regression, registry version 2) into
@@ -114,7 +120,8 @@ keeping v2 as champion and v3 as challenger, approved by all four team members
 on 28 November 2026. The saved comparison shows lower original recall for v3,
 equal later recall, only a modest later ROC-AUC gain and persistently poor
 young-adult detection. Numerical `promote: true` establishes eligibility rather
-than overriding the human release decision. The [Rhea demo script](phase3-demo-rhea.md)
+than overriding the human release decision. On 1 December 2026 the team released
+v3 with v2 retained for rollback ([release record](governance.md#release-decision--v3-released-1-december-2026)). The [Rhea demo script](phase3-demo-rhea.md)
 shows this distinction and the sensitivity evidence without retraining,
 changing an alias, or deploying a model.
 
@@ -227,7 +234,7 @@ merging, batch 1 gave 10 of 21 drifted features, ROC-AUC 0.828, recall 0.793 and
 | Challenger v3 vs champion v2, later holdout | ROC-AUC 0.846 vs 0.840 · recall 0.819 both | `reports/retraining/comparison.json` |
 | Challenger v3 vs champion v2, original holdout | recall 0.806 vs 0.827 | `reports/retraining/comparison.json` |
 | Ages 20–39, later holdout | 3 of 14 (v3) vs 1 of 14 (v2) positives detected | `reports/retraining/fairness.json` |
-| Release decision | keep v2 as champion; v3 stays `challenger` | [`governance.md`](governance.md#release-decision--challenger-v3) |
+| Release decisions | 28 Nov: keep v2. 1 Dec: v3 released, v2 kept for rollback | [`governance.md`](governance.md#release-decision--v3-released-1-december-2026) |
 | Automated tests | 417 passing on `main` before the documentation PRs | CI runs on `main` |
 
 ## Limitations and future work

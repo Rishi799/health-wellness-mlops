@@ -31,7 +31,7 @@ def test_builds_from_repository_evidence(tmp_path):
     assert 'id="fairlearn"' in page and "95% Wilson intervals" in page
     assert "1.3%–31.5%" in page  # Fairlearn v2 recall interval for ages 20–39 on 2021–23.
     assert 'id="shap"' in page and "positive-class log-odds" in page
-    assert "age · Champion v2: 0.90" in page and "age · Challenger v3: 0.80" in page
+    assert "age · v2 (rollback): 0.90" in page and "age · v3 (served): 0.80" in page
     for view in ("evidently", "fairlearn", "shap"):
         assert f'href="#{view}"' in page
     text = re.sub(r"data:image/[a-z]+;base64,[A-Za-z0-9+/=]+", "", page)  # ignore embedded images
@@ -233,3 +233,13 @@ def test_aif360_card_is_rendered_from_saved_report():
 
 def test_aif360_card_absent_without_report():
     assert dash.aif360_card(None) == "" and dash.aif360_card({"results": []}) == ""
+
+
+def test_v3_release_is_reflected_on_the_dashboard():
+    """models/model_info.json says v3 is served; the page must not claim v2 is still the champion."""
+    page = dash.render(dash.collect(dash.ROOT))
+    assert dash.served_version(dash.collect(dash.ROOT)) == "3"
+    assert "v3 released; v2 kept for rollback" in page
+    assert "Released: v3 serves since 1 Dec 2026; v2 kept for rollback" in page
+    assert "Team decision: keep v2 as champion" not in page
+    assert "champion stays v2" not in page

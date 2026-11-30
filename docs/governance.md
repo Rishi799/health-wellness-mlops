@@ -80,6 +80,9 @@ not a new unbiased selection experiment. Any tuning uses training-only validatio
 
 ## Current candidate and unresolved risks
 
+> **Historical (22–28 November).** Version 3 has since been released; see
+> [Release decision — v3 released](#release-decision--v3-released-1-december-2026).
+
 The saved [comparison](../reports/retraining/comparison.json) and
 [decision](../reports/retraining/promotion_decision.json) identify candidate
 run `893b1b05690d4870ba99b0628355395f`. The decision records registry version 3
@@ -96,6 +99,9 @@ reviews those tradeoffs. This recommendation does not change the eligibility
 formula, register a new model, or claim a team decision has already happened.
 
 ## Release decision — challenger v3
+
+> **Superseded on 1 December 2026** by the v3 release below. Kept as the record
+> of the first review.
 
 **Decision recorded:** 27 November 2026.
 
@@ -132,6 +138,49 @@ release. The existing gate permits this candidate, while the team considers
 old-population recall, equal later recall and unresolved subgroup risks in its
 release choice. The saved eligibility JSON is intentionally unchanged. Any
 future replacement needs new reviewed evidence and explicit release approval.
+
+## Release decision — v3 released, 1 December 2026
+
+**Status:** version 3 is the served champion. This supersedes the
+27–28 November decision above, which is kept as the record of the first review.
+
+**What was released.** [PR #60](https://github.com/Rishi799/health-wellness-mlops/pull/60)
+(author Rhea Parthiban, merged by Rishi Agarwal on 1 December 2026, 00:31 IST)
+exported MLflow version 3 (run `893b1b05690d4870ba99b0628355395f`) as
+`models/model.skops` with metadata in `models/model_info.json`. Required CI
+checks passed on the pull request and on `main`; CD deployed merge commit
+`e8e7142f7acc39fa176672f657ca20b509f9dd97` to Render.
+
+**Verification after release (1 December 2026).** The public `/health` and
+`/model-info` report model version `3`, run `893b1b05…` and service commit
+`e8e7142`. Three synthetic profiles returned HTTP 200 from version 3. The
+regenerated [quality report](../reports/model_quality.json) passes every hard
+rule: ROC-AUC 0.8495, recall 0.8062, improvement over the dummy 0.3495 and
+Brier 0.1608. The age 20–39 recall warning remains (3 of 17). The MLflow
+aliases are `champion` → 3, `rollback` → 2 and `challenger` → 3.
+
+**Evidence considered.** These figures are unchanged from the first review
+([comparison.json](../reports/retraining/comparison.json)):
+
+- **Later 2021–23 holdout:** v3 improves ROC-AUC from 0.8401 to 0.8457, precision from 0.4930 to 0.5056 and Brier from 0.1723 to 0.1658. Recall is equal at 0.8191.
+- **Original 2017–18 holdout:** v3's recall is 0.8062 against v2's 0.8270, so v3 misses 6 more of 289 at-risk adults. ROC-AUC is 0.8495 against 0.8502.
+- **Young adults:** detection stays poor, at 3/14 on the later holdout and 3/17 on the original one ([issue #25](https://github.com/Rishi799/health-wellness-mlops/issues/25)).
+
+**Rollback.** Version 2 is retained as the `rollback` alias and as image
+`ghcr.io/rishi799/health-wellness-api@sha256:2cd2cd9d84839c0512572ff38dd018cabb9baccb23861580e13e89f0fbcf6676`
+(commit `fb3ceea`). The procedure is in
+[render-deployment.md](render-deployment.md#6-promote-model-v3-and-retain-v2-for-rollback).
+
+**Team rationale and approvals — to be completed by the team.** PR #60 records
+no GitHub review approval and does not state why the 28 November decision was
+reversed. The handbook requires an explicit, recorded team decision for a model
+replacement. Before this release is presented as approved, add:
+
+- **Reason for releasing v3:** _to be written by the team_
+- **Approved by (names and date):** _to be confirmed_
+- **Accepted trade-offs:** the lower original-holdout recall and the unresolved young-adult gap.
+
+Do not present the placeholders above as completed approval.
 
 ## Trigger threshold review
 
