@@ -88,7 +88,7 @@ def test_main_writes_json_and_calibration(monkeypatch, tmp_path, synthetic_case)
     assert report["passed"]
     assert report["thresholds"] == gate.RULES
     assert report["model_name"] == "cardiometabolic-risk-model"
-    assert report["model_version"] == "2"
+    assert report["model_version"] == synthetic_case[0].model_version
     assert report["date"]
     assert plot.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
     assert sum(g["n"] for g in report["subgroups"] if g["field"] == "age") == 40

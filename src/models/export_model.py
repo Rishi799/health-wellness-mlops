@@ -65,12 +65,10 @@ def load_champion_model(
     model_name: str = DEFAULT_MODEL_NAME,
     alias: str = DEFAULT_ALIAS,
     fallback_version: str = DEFAULT_FALLBACK_VERSION,
+    *,
+    version: Optional[str] = None,
 ) -> Tuple[Any, Dict[str, Any]]:
-    """Load champion model from MLflow registry using alias with version fallback.
-
-    Requirement 1: Try loading via models:/<model_name>@<alias>
-    Requirement 2: If alias loading fails, use registered version 2 explicitly.
-    """
+    """Load an exact registry version or resolve the alias with a version fallback."""
     if client is None:
         client = MlflowClient()
 
@@ -78,21 +76,26 @@ def load_champion_model(
     resolved_version = str(fallback_version)
     load_source = None
 
-    # Step 1: Attempt to load using alias
+    if version is not None:
+        resolved_version = str(version)
+        load_source = f"models:/{model_name}/{resolved_version}"
+        model = mlflow.sklearn.load_model(load_source)
+
     alias_uri = f"models:/{model_name}@{alias}"
-    try:
-        model = mlflow.sklearn.load_model(alias_uri)
-        load_source = alias_uri
+    if version is None:
         try:
-            mv = client.get_model_version_by_alias(model_name, alias)
-            resolved_version = str(mv.version)
-        except Exception:
-            resolved_version = str(fallback_version)
-    except Exception as exc:
-        warnings.warn(
-            f"Failed to load model using alias URI '{alias_uri}' ({type(exc).__name__}: {exc}). "
-            f"Falling back to explicit registered version '{fallback_version}'."
-        )
+            model = mlflow.sklearn.load_model(alias_uri)
+            load_source = alias_uri
+            try:
+                mv = client.get_model_version_by_alias(model_name, alias)
+                resolved_version = str(mv.version)
+            except Exception:
+                resolved_version = str(fallback_version)
+        except Exception as exc:
+            warnings.warn(
+                f"Failed to load model using alias URI '{alias_uri}' ({type(exc).__name__}: {exc}). "
+                f"Falling back to explicit registered version '{fallback_version}'."
+            )
 
     # Step 2: Fallback to version if alias loading failed
     if model is None:
@@ -122,6 +125,8 @@ def load_champion_model(
         test_recall = float(tags.get("recall", 0.0))
         threshold = float(tags.get("threshold", DEFAULT_THRESHOLD))
     except Exception as exc:
+        if version is not None:
+            raise
         warnings.warn(f"Could not retrieve full ModelVersion metadata for version {resolved_version}: {exc}")
 
     # Fallback to run metrics if needed
@@ -130,10 +135,11 @@ def load_champion_model(
             run = client.get_run(source_run_id)
             if git_commit == "unknown":
                 git_commit = run.data.tags.get("git_commit", "unknown")
-            if test_roc_auc == 0.0 and "roc_auc" in run.data.metrics:
-                test_roc_auc = float(run.data.metrics["roc_auc"])
-            if test_recall == 0.0 and "recall" in run.data.metrics:
-                test_recall = float(run.data.metrics["recall"])
+            metrics = run.data.metrics
+            if test_roc_auc == 0.0:
+                test_roc_auc = float(metrics.get("roc_auc", metrics.get("2017-2018_roc_auc", 0.0)))
+            if test_recall == 0.0:
+                test_recall = float(metrics.get("recall", metrics.get("2017-2018_recall", 0.0)))
         except Exception:
             pass
 
@@ -304,6 +310,8 @@ def export_and_verify(
     fallback_version: str = DEFAULT_FALLBACK_VERSION,
     test_csv_path: Union[str, Path] = DEFAULT_TEST_CSV,
     sample_size: int = 50,
+    *,
+    version: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Orchestrate model export, metadata writing, and dual-sample parity verification."""
     output_dir = Path(output_dir)
@@ -317,6 +325,7 @@ def export_and_verify(
         model_name=model_name,
         alias=alias,
         fallback_version=fallback_version,
+        version=version,
     )
 
     # 2. Extract ordered features
@@ -364,6 +373,7 @@ def main():
     parser.add_argument("--model-name", default=DEFAULT_MODEL_NAME, help="Registered model name")
     parser.add_argument("--alias", default=DEFAULT_ALIAS, help="Target model alias")
     parser.add_argument("--fallback-version", default=DEFAULT_FALLBACK_VERSION, help="Fallback version")
+    parser.add_argument("--version", help="Export this exact registered version without alias lookup or fallback")
     parser.add_argument("--output-dir", default=str(DEFAULT_OUTPUT_DIR), help="Output directory")
     parser.add_argument("--sample-size", type=int, default=50, help="Test rows for parity check")
     args = parser.parse_args()
@@ -376,7 +386,10 @@ def main():
 
     print("=== Phase 2 Task C — Model Export ===")
     print(f"Tracking URI: {tracking_uri}")
-    print(f"Attempting to load champion model '{args.model_name}'...")
+    if args.version is None:
+        print(f"Attempting to load champion model '{args.model_name}'...")
+    else:
+        print(f"Loading registered model '{args.model_name}' version {args.version}...")
 
     results = export_and_verify(
         output_dir=args.output_dir,
@@ -384,6 +397,7 @@ def main():
         alias=args.alias,
         fallback_version=args.fallback_version,
         sample_size=args.sample_size,
+        version=args.version,
     )
 
     print("\nExport completed successfully:")

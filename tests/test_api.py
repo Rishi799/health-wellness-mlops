@@ -13,6 +13,7 @@ Covers:
   - Unloaded model rejection (HTTP 503)
 """
 
+import json
 from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
@@ -42,6 +43,11 @@ def client():
     """Create FastAPI test client."""
     with TestClient(app) as test_client:
         yield test_client
+
+
+@pytest.fixture
+def expected_model_version():
+    return json.loads(predictor.info_path.read_text(encoding="utf-8"))["model_version"]
 
 
 @pytest.fixture
@@ -184,14 +190,14 @@ def test_predict_endpoint_exact_boundary_probabilities(
 # ==============================================================================
 
 
-def test_health_endpoint_healthy(client):
+def test_health_endpoint_healthy(client, expected_model_version):
     """Verify /health returns HTTP 200 when model is properly loaded."""
     response = client.get("/health")
     assert response.status_code == 200
     data = response.json()
     assert data["status"] == "healthy"
     assert data["model_loaded"] is True
-    assert data["model_version"] == "2"
+    assert data["model_version"] == expected_model_version
     assert data["error"] is None
 
 
@@ -216,13 +222,13 @@ def test_health_endpoint_503_when_model_fails_to_load(client):
 # ==============================================================================
 
 
-def test_model_info_endpoint_success(client):
+def test_model_info_endpoint_success(client, expected_model_version):
     """Verify /model-info returns metadata matching models/model_info.json."""
     response = client.get("/model-info")
     assert response.status_code == 200
     data = response.json()
     assert data["model_name"] == "cardiometabolic-risk-model"
-    assert data["model_version"] == "2"
+    assert data["model_version"] == expected_model_version
     assert len(data["features"]) == 21
     assert data["features"][0] == "age"
     assert data["features"][-1] == "phq9_category"
@@ -247,7 +253,7 @@ def test_model_info_503_when_unloaded(client):
 # ==============================================================================
 
 
-def test_predict_low_risk(client, low_risk_payload):
+def test_predict_low_risk(client, low_risk_payload, expected_model_version):
     """Verify end-to-end low-risk prediction."""
     response = client.post("/predict", json=low_risk_payload)
     assert response.status_code == 200
@@ -255,11 +261,11 @@ def test_predict_low_risk(client, low_risk_payload):
     assert data["risk_band"] == "Low"
     assert data["risk_score"] < 30.0
     assert 0.0 <= data["probability"] <= 1.0
-    assert data["model_version"] == "2"
+    assert data["model_version"] == expected_model_version
     assert data["disclaimer"] == CLINICAL_DISCLAIMER
 
 
-def test_predict_high_risk(client, high_risk_payload):
+def test_predict_high_risk(client, high_risk_payload, expected_model_version):
     """Verify end-to-end high-risk prediction."""
     response = client.post("/predict", json=high_risk_payload)
     assert response.status_code == 200
@@ -267,7 +273,7 @@ def test_predict_high_risk(client, high_risk_payload):
     assert data["risk_band"] == "High"
     assert data["risk_score"] >= 60.0
     assert 0.0 <= data["probability"] <= 1.0
-    assert data["model_version"] == "2"
+    assert data["model_version"] == expected_model_version
     assert data["disclaimer"] == CLINICAL_DISCLAIMER
 
 
@@ -280,7 +286,7 @@ def test_predict_moderate_risk(client, moderate_risk_payload):
     assert 30.0 <= data["risk_score"] < 60.0
 
 
-def test_predict_missing_values_allowed(client):
+def test_predict_missing_values_allowed(client, expected_model_version):
     """Requirement 5 & 9: Support optional/missing input values where allowed."""
     minimal_payload = {
         "age": 45,
@@ -293,7 +299,7 @@ def test_predict_missing_values_allowed(client):
     assert "probability" in data
     assert "risk_score" in data
     assert data["risk_band"] in ["Low", "Moderate", "High"]
-    assert data["model_version"] == "2"
+    assert data["model_version"] == expected_model_version
 
 
 def test_predict_explicit_nulls(client):

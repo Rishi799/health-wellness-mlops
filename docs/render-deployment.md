@@ -112,7 +112,41 @@ On 10 November 2026, the public API passed a baseline smoke check on `0acf8cf`. 
 
 The service's default image reference is `:latest` and Render checks `/health`. GitHub CD supplies a SHA tag through the deploy hook. Model version 2 comes from MLflow run `077b778198d448628bf29fbf8c4fd9e6`. [Public model information](https://health-wellness-api.onrender.com/model-info) · [Release CI](https://github.com/Rishi799/health-wellness-mlops/actions/runs/42282663898) · [Release CD](https://github.com/Rishi799/health-wellness-mlops/actions/runs/42283291228)
 
-## 6. Troubleshooting and evidence
+## 6. Promote model v3 and retain v2 for rollback
+
+The live service passed the v2 smoke test on 30 November 2026. The v2 application commit is `fb3ceeaf4a2cd73159bc8662278b97266b213f3f`. Its GHCR tag resolved to this rollback image:
+
+```text
+ghcr.io/rishi799/health-wellness-api@sha256:2cd2cd9d84839c0512572ff38dd018cabb9baccb23861580e13e89f0fbcf6676
+```
+
+1. In Render, record the live deploy entry and confirm its image digest before releasing v3. Retain the v2 commit tag and digest in GHCR.
+2. Review the [v3 promotion decision](https://github.com/Rishi799/health-wellness-mlops/blob/main/reports/retraining/promotion_decision.json) and [model card](https://github.com/Rishi799/health-wellness-mlops/blob/main/docs/model_card.md) in the release PR. V3 is registered as `challenger` from run `893b1b05690d4870ba99b0628355395f`. Recall on the original holdout fell from about 82.7% to 80.6%. The recorded numerical promotion decision requires review.
+3. Use a Git checkout of current `main` with the exact-version exporter, repository dependencies and DagsHub write access. Pull the processed test data with DVC, then run the export, quality gate and tests:
+
+   ```powershell
+   dvc pull
+   python -m src.models.export_model --version 3
+   python -m src.models.quality_gate
+   python -m pytest -q
+   ```
+
+4. After those pass, run `dvc add models/model.skops` and `dvc push models/model.skops.dvc`. Include both `models/model.skops.dvc` and `models/model_info.json` in the PR. Confirm that the metadata identifies version 3 and the expected source run. Merge through the existing CI and review flow, then wait for CD and verify the public service:
+
+   ```powershell
+   python -m scripts.smoke_test --base-url https://health-wellness-api.onrender.com --expected-commit FULL_V3_RELEASE_SHA --expected-model-version 3 --attempts 60 --delay 10 --timeout 20
+   ```
+
+5. Once v3 passes the public smoke test, assign the MLflow registry aliases `rollback` to v2 and `champion` to v3. Render serves the artifact bundled in its image.
+6. If v3 needs to be reverted, use the recorded v2 deploy entry in Render or deploy the v2 digest above. After Render reports Live, verify the rollback:
+
+   ```powershell
+   python -m scripts.smoke_test --base-url https://health-wellness-api.onrender.com --expected-commit fb3ceeaf4a2cd73159bc8662278b97266b213f3f --expected-model-version 2 --attempts 60 --delay 10 --timeout 20
+   ```
+
+   If the registry champion had already been moved to v3, restore `champion` to v2.
+
+## 7. Troubleshooting and evidence
 
 | Symptom | Check |
 | --- | --- |

@@ -14,6 +14,7 @@ from pathlib import Path
 from statistics import NormalDist
 
 ROOT = Path(__file__).resolve().parents[2]
+CHAMPION_EVIDENCE_PATH = "reports/fairness/champion_v2_model_info.json"
 CYCLES = {"2017-2018": "2017", "2021-2023": "2021"}
 GROUPS = {"sex": ("1", "2"), "age": ("20-39", "40-59", "60-79", "80")}
 TEST_PATHS = {"2017-2018": "data/processed/test.csv",
@@ -124,7 +125,7 @@ def main(argv=None):
 
     try:
         comparison = read("reports/retraining/comparison.json")
-        champion_info = read("models/model_info.json")
+        champion_info = read(CHAMPION_EVIDENCE_PATH)
         assessments = {(model, cycle): read(f"reports/fairness/{model}_{suffix}.json")
                        for model in ("champion", "challenger") for cycle, suffix in CYCLES.items()}
         result = build_followup(comparison, assessments, champion_info)

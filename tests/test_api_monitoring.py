@@ -108,7 +108,7 @@ class TestSuccessfulPredictions:
         assert data["risk_band"] == "Low"
         assert data["risk_score"] < 30.0
         assert 0.0 <= data["probability"] <= 1.0
-        assert data["model_version"] == "2"
+        assert data["model_version"] == predictor.model_version
         assert data["disclaimer"] == CLINICAL_DISCLAIMER
 
     def test_moderate_risk_prediction(self, client, moderate_risk_payload):
