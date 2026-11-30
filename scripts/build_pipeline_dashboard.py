@@ -38,6 +38,23 @@ MODEL_NAME = "cardiometabolic-risk-model"
 GRAFANA_SNAPSHOT = "reports/phase3/screenshots/01-overall-dashboard.png"
 DAGSHUB_URL = "https://dagshub.com/Rishi799/health-wellness-mlops"
 
+DEFAULT_GRAFANA_URL = "http://localhost:3000"
+
+
+def _valid_http_url(raw: str | None) -> str | None:
+    """Return a stripped http(s) URL if valid, otherwise None."""
+    url = (raw or "").strip()
+    if not url:
+        return None
+    parsed = urllib.parse.urlparse(url)
+    return url if parsed.scheme in ("http", "https") and parsed.netloc else None
+
+
+def grafana_public_url() -> str | None:
+    """Return the configured public Grafana URL from GRAFANA_PUBLIC_URL, or None."""
+    return _valid_http_url(os.environ.get("GRAFANA_PUBLIC_URL"))
+
+
 # Every external link on the dashboard, in one place. Override any entry with an
 # environment variable, e.g.  MS_LINK_GRAFANA=http://192.168.1.20:3000
 LINKS = {
@@ -51,9 +68,32 @@ LINKS = {
     "api": LIVE_API,
     "api_docs": f"{LIVE_API}/docs",
     "api_local": "http://localhost:8000",
-    "grafana": "http://localhost:3000",
+    "grafana": DEFAULT_GRAFANA_URL,
 }
 LINKS.update({k: os.environ[f"MS_LINK_{k.upper()}"].rstrip("/") for k in LINKS if os.environ.get(f"MS_LINK_{k.upper()}")})
+_IMPORT_GRAFANA_PUBLIC_URL = grafana_public_url()
+if _IMPORT_GRAFANA_PUBLIC_URL:
+    LINKS["grafana"] = _IMPORT_GRAFANA_PUBLIC_URL
+
+
+def _resolve_grafana_public_url(d: dict) -> str | None:
+    if "grafana_public_url" in d:
+        return _valid_http_url(d.get("grafana_public_url"))
+    return grafana_public_url()
+
+
+def _grafana_sidebar_link(d: dict) -> tuple[str, str]:
+    """Return (url, subtitle) for the Grafana entry in the MLOps stack sidebar."""
+    public_url = _resolve_grafana_public_url(d)
+    if public_url:
+        return public_url, "Grafana Cloud · live"
+    ms_link = os.environ.get("MS_LINK_GRAFANA", "").strip().rstrip("/")
+    if ms_link:
+        return ms_link, "Local · port 3000"
+    fallback = LINKS["grafana"]
+    if _IMPORT_GRAFANA_PUBLIC_URL and fallback == _IMPORT_GRAFANA_PUBLIC_URL:
+        fallback = DEFAULT_GRAFANA_URL
+    return fallback, "Local · port 3000"
 
 PASS, WARN, FAIL, INFO, MISSING = "pass", "warn", "fail", "info", "missing"
 
@@ -286,6 +326,7 @@ def collect(root: Path, live: bool = False, registry: bool = False, api_url: str
     data["cd_workflow"] = bool(read_text(root, ".github/workflows/cd.yml"))
     data["dashboard_json"] = (root / "monitoring/grafana/dashboards/health-wellness-api.json").exists()
     data["grafana_snapshot"] = snapshot_data_uri(root)
+    data["grafana_public_url"] = grafana_public_url()
     data["simulator"] = export_simulator(root)
     data["roc_png"] = snapshot_data_uri(root, "reports/figures/ml_roc_curve.png", 900)
     data["calibration_png"] = snapshot_data_uri(root, "reports/figures/calibration.png", 900)
@@ -916,10 +957,37 @@ def page_performance(d):
     return "".join(blocks)
 
 
+def _grafana_card(d: dict) -> str:
+    """Render the Grafana card when a snapshot or public Grafana URL is available."""
+    snapshot = d.get("grafana_snapshot")
+    public_grafana = _resolve_grafana_public_url(d)
+    if not snapshot and not public_grafana:
+        return ""
+    parts = []
+    if public_grafana:
+        parts.append(
+            f'<div class="card-actions"><a class="btn link-btn" href="{esc(public_grafana)}" target="_blank" rel="noopener">'
+            f'{icon("grafana", 16)}<span>Open live Grafana Cloud dashboard</span>{icon("external", 13)}</a></div>'
+        )
+        sub = (
+            "Live Grafana Cloud dashboard; local Prometheus metrics also run at http://localhost:3000 via Docker Compose."
+            if snapshot
+            else "Live public Grafana Cloud dashboard."
+        )
+    else:
+        sub = "Prometheus metrics from the Docker Compose stack; open http://localhost:3000 while it runs."
+    if snapshot:
+        parts.append(f'<figure><img src="{snapshot}" alt="Grafana dashboard with simulated production traffic" loading="lazy"></figure>')
+    return card("Live service metrics (Grafana)", "".join(parts), sub)
+
+
 def page_drift(d):
     sets, batches = d.get("drift_sets", {}), d.get("batches") or []
     if not sets and not batches:
-        return card("Drift monitoring", empty_state("No drift reports", "Run python -m scripts.monitor_batch on a production batch."))
+        return (
+            card("Drift monitoring", empty_state("No drift reports", "Run python -m scripts.monitor_batch on a production batch."))
+            + _grafana_card(d)
+        )
     out = []
     full, shifted, control = sets.get("full_production"), sets.get("batch_shifted"), sets.get("negative_control")
     fired = [b for b in batches if b.get("retrain_needed")]
@@ -989,9 +1057,7 @@ def page_drift(d):
                        f'<td>{esc(r["monitored_input"])}</td></tr>' for r in demo)
         out.append(card("Latest induced-drift demo", f'<div class="table-wrap"><table><thead><tr><th>Scenario</th><th class="num">Inputs drifted</th><th>Prediction drift</th>'
                                                      f'<th>Trigger</th><th>Checked on</th></tr></thead><tbody>{rows}</tbody></table></div>', "From python -m scripts.drift_demo."))
-    if d.get("grafana_snapshot"):
-        out.append(card("Live service metrics (Grafana)", f'<figure><img src="{d["grafana_snapshot"]}" alt="Grafana dashboard with simulated production traffic" loading="lazy"></figure>',
-                        "Prometheus metrics from the Docker Compose stack; open http://localhost:3000 while it runs."))
+    out.append(_grafana_card(d))
     return "".join(out)
 
 
@@ -1424,7 +1490,7 @@ figure{margin:0}figure img{width:100%;border-radius:6px;border:1px solid var(--l
 .topbar{flex-wrap:nowrap}.top-right{flex-wrap:nowrap;gap:6px}.top-right .pill{padding:3px 9px}.top-right .btn{padding:5px 10px;white-space:nowrap}
 .kpi-label{flex-wrap:nowrap;white-space:nowrap;min-width:0}.kpi-label>span:not(.dot-status):not(.tipicon){overflow:hidden;text-overflow:ellipsis}.kpi-label .tipicon{margin-left:auto}
 .page-head{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;flex-wrap:wrap}
-.head-actions{display:flex;gap:8px;flex-wrap:wrap}.link-btn{text-decoration:none}.link-btn:hover{border-color:var(--accent);color:var(--accent)}
+.head-actions,.card-actions{display:flex;gap:8px;flex-wrap:wrap}.card-actions{margin-bottom:12px}.card-actions:last-child{margin-bottom:0}.link-btn{text-decoration:none}.link-btn:hover{border-color:var(--accent);color:var(--accent)}
 .btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}.btn.primary:hover{filter:brightness(1.08)}
 :root[data-theme="dark"] .btn.primary{color:#0B1220}
 .stack-label{padding:12px 0 6px}.stack{display:grid;gap:2px;margin:0 -6px}
@@ -1664,11 +1730,14 @@ def render(d: dict) -> str:
         return '<div class="head-actions">' + "".join(
             f'<a class="btn link-btn" href="{esc(LINKS[k])}" target="_blank" rel="noopener">{icon(ic, 16)}<span>{esc(t)}</span>{icon("external", 13)}</a>'
             for t, k, ic in acts) + "</div>"
-    stack = [("DagsHub", "Repo & DVC data", "dagshub", "dagshub"), ("MLflow UI", "Experiments & registry", "mlflow", "mlflow"),
-             ("Live API docs", "Swagger /docs", "api_docs", "docs"), ("Grafana", "Local · port 3000", "grafana", "grafana"),
-             ("GitHub", "Repository", "repo", "github")]
-    stack_html = "".join(f'<a class="stack-link" href="{esc(LINKS[k])}" target="_blank" rel="noopener" title="{esc(LINKS[k])}">{icon(ic, 15)}'
-                         f'<span><strong>{esc(t)}</strong><small>{esc(sub)}</small></span>{icon("external", 12)}</a>' for t, sub, k, ic in stack)
+    grafana_url, grafana_sub = _grafana_sidebar_link(d)
+    stack = [("DagsHub", "Repo & DVC data", LINKS["dagshub"], "dagshub"),
+             ("MLflow UI", "Experiments & registry", LINKS["mlflow"], "mlflow"),
+             ("Live API docs", "Swagger /docs", LINKS["api_docs"], "docs"),
+             ("Grafana", grafana_sub, grafana_url, "grafana"),
+             ("GitHub", "Repository", LINKS["repo"], "github")]
+    stack_html = "".join(f'<a class="stack-link" href="{esc(url)}" target="_blank" rel="noopener" title="{esc(url)}">{icon(ic, 15)}'
+                         f'<span><strong>{esc(t)}</strong><small>{esc(sub)}</small></span>{icon("external", 12)}</a>' for t, sub, url, ic in stack)
     bodies = {"overview": page_overview(d, items), "pipeline": page_pipeline(d, items), "data-quality": page_data_quality(d),
               "performance": page_performance(d), "drift": page_drift(d), "experiments": page_experiments(d), "registry": page_registry(d),
               "cicd": page_cicd(d), "reports": page_reports(d), "settings": page_settings(d), "playground": page_playground(d)}
