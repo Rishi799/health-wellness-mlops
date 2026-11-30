@@ -16,6 +16,7 @@ Invoke-RestMethod http://localhost:8000/health
 
 - Open Grafana at `http://localhost:3000` and bring up **Health & Wellness API**. Use the dashboard as a handoff point to Niranjan’s segment. Allow a scrape interval for traffic to show up.
 - Keep the [saved live-loop screenshot](../reports/drift/live_loop/evidently-live-loop.jpg), the [recorded drift summary](../reports/drift/live_loop/drift_summary.json) and the [recorded run verification](../reports/drift/live_loop/verification.json) handy. A complete 1,298-row run can be prepared ahead. The shorter live replay below demonstrates the request and logging path within the slot.
+- For the browser-only walkthrough, open the [Evidently replay results](https://rishi799.github.io/health-wellness-mlops/#evidently), [Fairlearn subgroup comparison](https://rishi799.github.io/health-wellness-mlops/#fairlearn) and [SHAP feature importance](https://rishi799.github.io/health-wellness-mlops/#shap). The public replay table uses aggregate results from the recorded run. Keep the original Evidently HTML open locally to show its detailed plots.
 
 ## Four-minute script
 
