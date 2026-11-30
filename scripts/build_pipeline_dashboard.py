@@ -324,6 +324,7 @@ def collect(root: Path, live: bool = False, registry: bool = False, api_url: str
         model: load_json(root, f"reports/explanations/{model}/shap_summary.json")
         for model in ("champion", "challenger")
     }
+    data["aif360"] = load_json(root, "reports/fairness/aif360_summary.json")
     data["drift_demo"] = load_json(root, "reports/drift/demo/demo_summary.json")
 
     governance = read_text(root, "docs/governance.md")
@@ -954,6 +955,71 @@ def fairlearn_card(reports):
                 anchor="fairlearn")
 
 
+AIF360_ROWS = [
+    ("disparate_impact", "Disparate impact", "ratio of flag rates · 1 = parity · common range 0.8–1.25"),
+    ("statistical_parity_difference", "Statistical parity difference", "flag-rate gap · 0 = parity"),
+    ("equal_opportunity_difference", "Equal opportunity difference", "recall gap · 0 = parity"),
+    ("average_odds_difference", "Average odds difference", "mean of recall and false-alarm gaps"),
+    ("false_negative_rate_difference", "False negative rate difference", "miss-rate gap · 0 = parity"),
+]
+
+
+def aif360_card(report):
+    """AI Fairness 360 group metrics, champion vs challenger, for sex and age."""
+    if not report or not report.get("results"):
+        return ""
+    results = {(r["model"], r["holdout"]): r for r in report["results"]}
+    models = [m for m in ("champion", "challenger") if any(k[0] == m for k in results)]
+    names = {"champion": "v2", "challenger": "v3"}
+    tables = []
+    for holdout, label in (("2021", "2021–23 later holdout"), ("2017", "2017–18 original holdout")):
+        cols = [(attr, m) for attr in ("sex", "age") for m in models if (m, holdout) in results]
+        if not cols:
+            continue
+        first = results[(cols[0][1], holdout)]["attributes"]
+        head = ("<tr><th rowspan=\"2\" scope=\"col\">Measure</th>"
+                + "".join(f'<th colspan="{sum(1 for a, _ in cols if a == attr)}" scope="colgroup">'
+                          f'{esc(first[attr]["compared_group"])} vs {esc(first[attr]["reference_group"])}</th>'
+                          for attr in ("sex", "age") if any(a == attr for a, _ in cols))
+                + "</tr><tr>" + "".join(f'<th scope="col" class="num">{names[m]}</th>' for _, m in cols) + "</tr>")
+        rows = []
+        for key, title, hint in AIF360_ROWS:
+            cells = []
+            for attr, m in cols:
+                a = results[(m, holdout)]["attributes"][attr]
+                value = a["metrics"][key]
+                flag = key in a["outside_reference_range"]
+                cells.append(f'<td class="num{" aif-out" if flag else ""}"'
+                             f'{" data-tip=" + chr(34) + "Outside the common reference range" + chr(34) if flag else ""}>'
+                             f'{"—" if value is None else (f"{value:.2f}" if key == "disparate_impact" else f"{value:+.2f}")}</td>')
+            rows.append(f'<tr><th scope="row">{esc(title)}<br><small>{esc(hint)}</small></th>{"".join(cells)}</tr>')
+        recall = "".join(
+            f'<td class="num">{pct(results[(m, holdout)]["attributes"][attr]["compared"]["true_positive_rate"], 1)} vs '
+            f'{pct(results[(m, holdout)]["attributes"][attr]["reference"]["true_positive_rate"], 1)}</td>' for attr, m in cols)
+        counts = "".join(
+            f'<td class="num">{results[(m, holdout)]["attributes"][attr]["compared"]["positives"]} vs '
+            f'{results[(m, holdout)]["attributes"][attr]["reference"]["positives"]}</td>' for attr, m in cols)
+        rows.append(f'<tr><th scope="row">Recall<br><small>compared vs reference group</small></th>{recall}</tr>')
+        rows.append(f'<tr><th scope="row">At-risk people<br><small>evidence behind each recall</small></th>{counts}</tr>')
+        tables.append(f'<details{" open" if not tables else ""}><summary>{label}</summary>'
+                      f'<div class="table-wrap"><table class="aif-table"><thead>{head}</thead><tbody>{"".join(rows)}</tbody></table></div></details>')
+    if not tables:
+        return ""
+    later = [r for r in report["results"] if r["holdout"] == "2021"]
+    sex_ok = [names[r["model"]] for r in later if not r["attributes"]["sex"]["outside_reference_range"]]
+    age_out = all(r["attributes"]["age"]["outside_reference_range"] for r in later)
+    takeaway = (f'Sex: {" and ".join(sex_ok) or "neither model"} within the common ranges on 2021–23 data. '
+                + ("Age 20–39: both models are far from parity on every measure — the known gap tracked in issue #25." if age_out and later
+                   else ""))
+    return card("AIF360 group fairness", "".join(tables)
+                + '<p class="note">Highlighted cells fall outside common reading conventions (ratio 0.8–1.25, gaps within ±0.10). '
+                  'They are not project release gates. Flag-rate measures also reflect real differences in how common '
+                  'the condition is in each group; the recall gap (equal opportunity) is the screening-relevant one.</p>',
+                f'IBM AI Fairness 360 {esc(str(report.get("aif360_version", "")))} metrics at the 0.50 threshold. '
+                'Favourable outcome = flagged at risk. Women compared with men; adults aged 20–39 compared with 40+.',
+                takeaway=takeaway.strip(), anchor="aif360")
+
+
 def shap_card(reports):
     if not all(reports.get(model) for model in ("champion", "challenger")):
         return ""
@@ -1063,7 +1129,7 @@ def page_performance(d):
                      takeaway=f"Predicted risks run slightly high at the top end, but the Brier score of {fmt(q['values']['brier_score'])} is within the 0.20 limit.")
     if imgs:
         blocks.append(f'<div class="grid-2">{imgs}</div>')
-    blocks.extend((fairlearn_card(d.get("fairlearn", {})), shap_card(d.get("shap", {}))))
+    blocks.extend((fairlearn_card(d.get("fairlearn", {})), aif360_card(d.get("aif360")), shap_card(d.get("shap", {}))))
     return "".join(blocks)
 
 
@@ -1337,7 +1403,7 @@ def page_reports(d):
                               "reports/drift/live_loop/drift_summary.json", "reports/drift/live_loop/evidently-live-loop.jpg",
                               "reports/retraining/trigger_sensitivity.json", "docs/monitoring-runbook.md"]),
               ("Governance", ["reports/retraining/comparison.json", "reports/retraining/promotion_decision.json", "reports/retraining/fairness.json",
-                              "reports/fairness/champion_2021.json", "reports/fairness/challenger_2021.json",
+                              "reports/fairness/champion_2021.json", "reports/fairness/challenger_2021.json", "reports/fairness/aif360_summary.json",
                               "reports/fairness/champion_2017.json", "reports/fairness/challenger_2017.json",
                               "reports/explanations/champion/shap_summary.json", "reports/explanations/challenger/shap_summary.json",
                               "docs/governance.md", "docs/phase3-deliverables.md"])]
@@ -1352,6 +1418,8 @@ def page_reports(d):
     if any(report and fairness.get((period, "challenger"))
            for (period, model), report in fairness.items() if model == "champion"):
         views.append(("fairlearn", "Fairlearn subgroup comparison"))
+    if (d.get("aif360") or {}).get("results"):
+        views.append(("aif360", "AIF360 group fairness"))
     if all((d.get("shap") or {}).get(model) for model in ("champion", "challenger")):
         views.append(("shap", "SHAP feature importance"))
     if views:
@@ -1660,7 +1728,7 @@ figure{margin:0}figure img{width:100%;border-radius:6px;border:1px solid var(--l
 .topbar{flex-wrap:nowrap}.top-right{flex-wrap:nowrap;gap:6px}.top-right .pill{padding:3px 9px}.top-right .btn{padding:5px 10px;white-space:nowrap}
 .kpi-label{flex-wrap:nowrap;white-space:nowrap;min-width:0}.kpi-label>span:not(.dot-status):not(.tipicon){overflow:hidden;text-overflow:ellipsis}.kpi-label .tipicon{margin-left:auto}
 .page-head{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;flex-wrap:wrap}
-.head-actions,.card-actions{display:flex;gap:8px;flex-wrap:wrap}.card-actions{margin-bottom:12px}.grafana-facts{list-style:none;margin:0 0 14px;padding:0;display:grid;gap:8px}.grafana-facts li{display:grid;grid-template-columns:90px 1fr;gap:10px;font-size:13.5px}.grafana-facts strong{color:var(--ink-3);font-weight:600}.grafana-local{margin-top:14px}.grafana-local summary{cursor:pointer;color:var(--ink-3);font-size:13px;margin-bottom:10px}.card-actions:last-child{margin-bottom:0}.link-btn{text-decoration:none}.link-btn:hover{border-color:var(--accent);color:var(--accent)}
+.head-actions,.card-actions{display:flex;gap:8px;flex-wrap:wrap}.card-actions{margin-bottom:12px}.aif-table td.aif-out{background:color-mix(in srgb,var(--warn) 16%,transparent);font-weight:600}.aif-table th small{color:var(--ink-3);font-weight:400}.grafana-facts{list-style:none;margin:0 0 14px;padding:0;display:grid;gap:8px}.grafana-facts li{display:grid;grid-template-columns:90px 1fr;gap:10px;font-size:13.5px}.grafana-facts strong{color:var(--ink-3);font-weight:600}.grafana-local{margin-top:14px}.grafana-local summary{cursor:pointer;color:var(--ink-3);font-size:13px;margin-bottom:10px}.card-actions:last-child{margin-bottom:0}.link-btn{text-decoration:none}.link-btn:hover{border-color:var(--accent);color:var(--accent)}
 .btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}.btn.primary:hover{filter:brightness(1.08)}
 :root[data-theme="dark"] .btn.primary{color:#0B1220}
 .stack-label{padding:12px 0 6px}.stack{display:grid;gap:2px;margin:0 -6px}

@@ -220,3 +220,16 @@ def test_page_has_live_layer_hooks():
     for hook in ('id="live-pill"', 'id="lv-status"', 'id="lv-latency"', 'id="lv-model"', 'id="lv-commit"', 'id="lv-spark"',
                  f'data-api="{dash.LIVE_API}"', "setInterval(pollApi,30000)", "visibilitychange"):
         assert hook in page, hook
+
+
+def test_aif360_card_is_rendered_from_saved_report():
+    page = dash.render(dash.collect(dash.ROOT))
+    assert 'id="aif360"' in page and "AIF360 group fairness" in page
+    assert "Equal opportunity difference" in page and "Disparate impact" in page
+    assert "Age 20–39 vs Age 40+" in page and "Women vs Men" in page
+    assert "7.1% vs 84.7%" in page  # v2 recall, ages 20-39 vs 40+, 2021-23 holdout
+    assert 'href="#aif360"' in page
+
+
+def test_aif360_card_absent_without_report():
+    assert dash.aif360_card(None) == "" and dash.aif360_card({"results": []}) == ""
