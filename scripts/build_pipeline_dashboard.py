@@ -315,6 +315,15 @@ def collect(root: Path, live: bool = False, registry: bool = False, api_url: str
     data["sensitivity"] = load_json(root, "reports/retraining/trigger_sensitivity.json")
     data["promotion"] = load_json(root, "reports/retraining/promotion_decision.json")
     data["comparison"] = load_json(root, "reports/retraining/comparison.json")
+    data["fairlearn"] = {
+        (period, model): load_json(root, f"reports/fairness/{model}_{year}.json")
+        for period, year in (("2021–23", "2021"), ("2017–18", "2017"))
+        for model in ("champion", "challenger")
+    }
+    data["shap"] = {
+        model: load_json(root, f"reports/explanations/{model}/shap_summary.json")
+        for model in ("champion", "challenger")
+    }
     data["drift_demo"] = load_json(root, "reports/drift/demo/demo_summary.json")
 
     governance = read_text(root, "docs/governance.md")
@@ -897,6 +906,81 @@ def gate_card(label, value, limit, lower_is_better=False, scale=1.0, note=""):
             f'<span class="bar-fill" style="width:{fill:.1f}%"></span><span class="bar-mark" style="left:{mark:.1f}%" data-tip="Threshold {limit:.2f}"></span></div></div>')
 
 
+def fairlearn_card(reports):
+    labels = {"1": "Men", "2": "Women"}
+    models = ("champion", "challenger")
+    tables = []
+    for period in ("2021–23", "2017–18"):
+        pair = [reports.get((period, model)) for model in models]
+        if not all(pair):
+            continue
+        rows = []
+        for field in ("sex", "age"):
+            groups = [{g["group"]: g for g in report[field]["groups"]} for report in pair]
+            for group in dict.fromkeys([*groups[0], *groups[1]]):
+                label = labels.get(group, "Age 80+" if group == "80" else f"Age {group}")
+                cells = []
+                for by_group in groups:
+                    values = by_group.get(group, {})
+                    interval = values.get("recall_ci95_wilson")
+                    ci = "–".join(pct(limit, 1) for limit in interval) if interval else "—"
+                    cells.append(
+                        f'<td class="num">{values.get("positives", "—")}</td>'
+                        f'<td class="num">{pct(values.get("recall"), 1)}</td>'
+                        f'<td class="num">{ci}</td>'
+                        f'<td class="num">{pct(values.get("precision"), 1)}</td>'
+                        f'<td class="num">{pct(values.get("selection_rate"), 1)}</td>'
+                    )
+                rows.append(f'<tr><th scope="row">{esc(label)}</th>{"".join(cells)}</tr>')
+        headers = "".join(f'<th scope="col">{name}</th>'
+                          for name in ("Positives", "Recall", "95% CI", "Precision", "Selection rate"))
+        gaps = ". ".join(
+            f'{field.capitalize()}: {pct(pair[0][field]["recall_difference"], 1)} vs '
+            f'{pct(pair[1][field]["recall_difference"], 1)}' for field in ("sex", "age")
+        )
+        tables.append(
+            f'<details{" open" if not tables else ""}><summary>{period} holdout</summary>'
+            f'<p>Recall gaps (champion then challenger): {gaps}.</p>'
+            '<div class="table-wrap"><table><thead><tr><th rowspan="2" scope="col">Group</th>'
+            '<th colspan="5" scope="colgroup">Champion v2</th><th colspan="5" scope="colgroup">Challenger v3</th></tr>'
+            f'<tr>{headers}{headers}</tr></thead>'
+            f'<tbody>{"".join(rows)}</tbody></table></div></details>'
+        )
+    if not tables:
+        return ""
+    return card("Fairlearn subgroup comparison", "".join(tables),
+                "Sex and age groups on matched holdouts at the 0.50 decision threshold. "
+                "Positive counts and 95% Wilson intervals show how much evidence supports each recall estimate.",
+                anchor="fairlearn")
+
+
+def shap_card(reports):
+    if not all(reports.get(model) for model in ("champion", "challenger")):
+        return ""
+    champion, challenger = (reports[model] for model in ("champion", "challenger"))
+    values = {}
+    for model_index, report in enumerate((champion, challenger)):
+        for feature in report["features"]:
+            scores = values.setdefault(feature["feature"], [None, None])
+            scores[model_index] = feature["mean_absolute_shap"]
+    ranked = sorted(values.items(), key=lambda item: max(value or 0 for value in item[1]), reverse=True)
+    rows = [(feature.replace("_", " "), scores) for feature, scores in ranked]
+    series = [("Champion v2", "s-navy"), ("Challenger v3", "s-indigo")]
+    table_rows = "".join(f'<tr><th scope="row">{esc(feature)}</th>'
+                         f'<td class="num">{fmt(scores[0])}</td><td class="num">{fmt(scores[1])}</td></tr>'
+                         for feature, scores in rows)
+    body = (hbar_chart(rows[:10], series, row_h=44) + legend(series)
+            + '<details><summary>All feature values</summary><div class="table-wrap"><table>'
+            '<thead><tr><th scope="col">Feature</th><th scope="col">Champion v2</th>'
+            '<th scope="col">Challenger v3</th></tr></thead>'
+            f'<tbody>{table_rows}</tbody></table></div></details>')
+    return card("SHAP feature importance", body,
+                f'Top 10 inputs by mean absolute SHAP in {champion["units"]}, from '
+                f'{champion["sample_rows"]:,} champion and {challenger["sample_rows"]:,} challenger examples. '
+                'Larger values indicate greater influence on the model score.',
+                anchor="shap")
+
+
 def page_performance(d):
     q, models = d.get("quality"), d.get("models") or []
     if not q and not models:
@@ -979,6 +1063,7 @@ def page_performance(d):
                      takeaway=f"Predicted risks run slightly high at the top end, but the Brier score of {fmt(q['values']['brier_score'])} is within the 0.20 limit.")
     if imgs:
         blocks.append(f'<div class="grid-2">{imgs}</div>')
+    blocks.extend((fairlearn_card(d.get("fairlearn", {})), shap_card(d.get("shap", {}))))
     return "".join(blocks)
 
 
@@ -1009,6 +1094,39 @@ def _grafana_card(d: dict) -> str:
         if snapshot:
             parts.append(f'<figure><img src="{snapshot}" alt="Grafana dashboard with simulated production traffic" loading="lazy"></figure>')
     return card("Live service metrics (Grafana)", "".join(parts), sub)
+
+
+def evidently_card(summary):
+    methods = summary["methods"]
+    threshold = methods["column_threshold"]
+    distances = summary["distances"]
+    flagged = set(summary["drifted_features"])
+    rows = []
+    for feature in sorted(summary["missing_fractions"], key=distances.__getitem__, reverse=True):
+        missing = summary["missing_fractions"][feature]
+        rows.append(
+            f'<tr><th scope="row">{esc(feature.replace("_", " "))}</th>'
+            f'<td class="num">{fmt(distances[feature])}</td><td>{"Drifted" if feature in flagged else "Stable"}</td>'
+            f'<td class="num">{pct(missing["reference"], 1)}</td><td class="num">{pct(missing["current"], 1)}</td></tr>'
+        )
+    contents = (
+        f'<p>Prediction drift: <strong>{"Detected" if summary["prediction_drift"] else "Not detected"}</strong> '
+        f'(distance {fmt(distances["prediction"])}, threshold {fmt(threshold, 2)}).</p>'
+        f'<label class="search">{icon("search", 16)}<input type="search" placeholder="Filter features" '
+        'data-filter-table="evidently-features" aria-label="Filter Evidently features"></label>'
+        '<div class="table-wrap"><table id="evidently-features"><thead><tr><th>Input feature</th>'
+        '<th>Distance</th><th>Result</th><th>Training missing</th><th>Replay missing</th></tr></thead>'
+        f'<tbody>{"".join(rows)}</tbody></table></div>'
+    )
+    return card(
+        "Evidently results from the API replay", contents,
+        f'{summary["reference_rows"]:,} training rows compared with {summary["current_rows"]:,} '
+        f'API-logged predictions from champion v{summary["model_version"]}. A feature drifts at {threshold:.2f} '
+        f'using {methods["numeric"]} for numeric features and {methods["categorical"]} for categories.',
+        takeaway=f'{len(flagged)} of {summary["feature_count"]} features drifted '
+                 f'({pct(summary["share_drifted_features"], 1)}). The dataset threshold is {pct(methods["dataset_threshold"])}.',
+        anchor="evidently",
+    )
 
 
 def page_drift(d):
@@ -1087,6 +1205,8 @@ def page_drift(d):
                        f'<td>{esc(r["monitored_input"])}</td></tr>' for r in demo)
         out.append(card("Latest induced-drift demo", f'<div class="table-wrap"><table><thead><tr><th>Scenario</th><th class="num">Inputs drifted</th><th>Prediction drift</th>'
                                                      f'<th>Trigger</th><th>Checked on</th></tr></thead><tbody>{rows}</tbody></table></div>', "From python -m scripts.drift_demo."))
+    if sets.get("live_loop"):
+        out.append(evidently_card(sets["live_loop"]))
     out.append(_grafana_card(d))
     return "".join(out)
 
@@ -1214,17 +1334,30 @@ def page_reports(d):
     groups = [("Data", ["reports/validation_2017-2018.json", "reports/validation_2021-2023.json", "dvc.yaml", "docs/data-cleaning-decisions.md"]),
               ("Model", ["reports/model_comparison.csv", "reports/model_quality.json", "models/model_info.json", "docs/model_card.md"]),
               ("Monitoring", ["reports/drift/batch_results.json", "reports/drift/full_production/performance.json", "reports/drift/live_loop/verification.json",
+                              "reports/drift/live_loop/drift_summary.json", "reports/drift/live_loop/evidently-live-loop.jpg",
                               "reports/retraining/trigger_sensitivity.json", "docs/monitoring-runbook.md"]),
               ("Governance", ["reports/retraining/comparison.json", "reports/retraining/promotion_decision.json", "reports/retraining/fairness.json",
+                              "reports/fairness/champion_2021.json", "reports/fairness/challenger_2021.json",
+                              "reports/fairness/champion_2017.json", "reports/fairness/challenger_2017.json",
+                              "reports/explanations/champion/shap_summary.json", "reports/explanations/challenger/shap_summary.json",
                               "docs/governance.md", "docs/phase3-deliverables.md"])]
     out = []
     for title, paths in groups:
         items = "".join(f'<li><a href="{REPO_URL}/blob/main/{esc(p)}" target="_blank" rel="noopener">{icon("reports", 16)}<span>{esc(p)}</span>{icon("external", 14)}</a></li>' for p in paths)
         out.append(card(title, f'<ul class="filelist">{items}</ul>'))
-    local = [("reports/drift/demo/baseline/baseline_drift.html", "Drift demo — baseline"), ("reports/drift/demo/induced_drift/induced_drift_drift.html", "Drift demo — induced drift")]
-    local_items = "".join(f'<li><a href="../{p.split("reports/", 1)[1]}">{icon("reports", 16)}<span>{esc(label)}</span></a></li>' for p, label in local if (ROOT / p).exists())
-    out.append(card("Evidently reports on this machine", f'<ul class="filelist">{local_items}</ul>' if local_items
-                    else empty_state("No local Evidently reports", "Run python -m scripts.drift_demo --offline to create them.")))
+    views = []
+    if d.get("drift_sets", {}).get("live_loop"):
+        views.append(("evidently", "Evidently results from the API replay"))
+    fairness = d.get("fairlearn", {})
+    if any(report and fairness.get((period, "challenger"))
+           for (period, model), report in fairness.items() if model == "champion"):
+        views.append(("fairlearn", "Fairlearn subgroup comparison"))
+    if all((d.get("shap") or {}).get(model) for model in ("champion", "challenger")):
+        views.append(("shap", "SHAP feature importance"))
+    if views:
+        items = "".join(f'<li><a href="#{anchor}">{icon("reports", 16)}<span>{label}</span></a></li>'
+                        for anchor, label in views)
+        out.insert(0, card("Phase 3 report views", f'<ul class="filelist">{items}</ul>'))
     return f'<div class="grid-2">{"".join(out)}</div>'
 
 

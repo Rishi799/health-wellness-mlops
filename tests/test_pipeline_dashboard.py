@@ -25,6 +25,15 @@ def test_builds_from_repository_evidence(tmp_path):
     assert "358 checks · 0 failed" in page
     assert "0.850" in page and "0.827" in page
     assert "Induced drift" in page and "Negative control" in page
+    assert "10 of 21 features drifted (47.6%" in page
+    assert 'data-filter-table="evidently-features"' in page
+    assert "Prediction drift: <strong>Not detected</strong>" in page
+    assert 'id="fairlearn"' in page and "95% Wilson intervals" in page
+    assert "1.3%–31.5%" in page  # Fairlearn v2 recall interval for ages 20–39 on 2021–23.
+    assert 'id="shap"' in page and "positive-class log-odds" in page
+    assert "age · Champion v2: 0.90" in page and "age · Challenger v3: 0.80" in page
+    for view in ("evidently", "fairlearn", "shap"):
+        assert f'href="#{view}"' in page
     text = re.sub(r"data:image/[a-z]+;base64,[A-Za-z0-9+/=]+", "", page)  # ignore embedded images
     assert not re.search(r"\bnan\b", text, re.IGNORECASE)  # no missing numbers rendered
 
