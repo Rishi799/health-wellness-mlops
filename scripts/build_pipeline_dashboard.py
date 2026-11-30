@@ -331,6 +331,8 @@ def collect(root: Path, live: bool = False, registry: bool = False, api_url: str
     match = re.search(r"\*\*Approved by:\*\*\s*(.+?)\n\n", governance, re.S)
     data["approval"] = " ".join(match.group(1).split()) if match else None
     data["governance_doc"] = bool(governance)
+    release = re.search(r"## Release decision — v3 released.*?(?=\n## )", governance, re.S)
+    data["v3_release"] = {"pending": "_to be confirmed_" in release.group(0)} if release else None
     data["model_card"] = bool(read_text(root, "docs/model_card.md"))
     data["ci_monitoring"] = "monitor_batch" in read_text(root, ".github/workflows/ci.yml")
     data["cd_workflow"] = bool(read_text(root, ".github/workflows/cd.yml"))
@@ -465,15 +467,20 @@ def stages(d: dict) -> list[dict]:
                 "evidence": ["src/monitoring/retrain_trigger.py", "reports/retraining/trigger_sensitivity.json"]})
     out.append({"id": "challenger", "name": "Challenger vs champion", "short": "Challenger", "phase": 3,
                 "status": INFO if promo else MISSING,
-                "headline": ("v3 is eligible; champion stays v2" if promo and promo.get("promote") else "champion stays v2") if promo else "not available",
+                "headline": ("v3 released; v2 kept for rollback" if served_version(d) == "3" else
+                             ("v3 is eligible; champion stays v2" if promo.get("promote") else "champion stays v2")) if promo else "not available",
                 "facts": ([f"Later holdout ROC-AUC: v2 {fmt(promo['values']['champion_new_auc'])}, v3 {fmt(promo['values']['challenger_new_auc'])}",
                            f"Later holdout recall: v2 {fmt(promo['values']['champion_new_recall'])}, v3 {fmt(promo['values']['challenger_new_recall'])}",
-                           "Champion alias moved: " + ("yes" if promo.get("champion_alias_changed") else "no")] if promo else []),
+                           f"Served model: v{served_version(d)}" + (" since 1 Dec 2026 (PR #60)" if served_version(d) == "3" else "")] if promo else []),
                 "evidence": ["reports/retraining/comparison.json", "reports/retraining/promotion_decision.json"]})
     out.append({"id": "governance", "name": "Governance", "short": "Governance", "phase": 3,
-                "status": PASS if d.get("approval") else (WARN if d.get("governance_doc") else MISSING),
-                "headline": "Release decision approved by the team" if d.get("approval") else ("Approval pending" if d.get("governance_doc") else "not available"),
-                "facts": ([f"Approved by {d['approval']}"] if d.get("approval") else []) +
+                "status": (WARN if (d.get("v3_release") or {}).get("pending") else PASS) if d.get("approval") else (WARN if d.get("governance_doc") else MISSING),
+                "headline": ("v3 release: approvals to record" if (d.get("v3_release") or {}).get("pending") else
+                             ("v3 release recorded" if d.get("v3_release") else "Release decision approved by the team")) if d.get("approval")
+                            else ("Approval pending" if d.get("governance_doc") else "not available"),
+                "facts": ([f"First review (keep v2) approved by {d['approval']}"] if d.get("approval") else []) +
+                         (["v3 released on 1 Dec 2026; reason and approvals to be added in governance.md"]
+                          if (d.get("v3_release") or {}).get("pending") else []) +
                          ["Model card, Fairlearn subgroup review and SHAP explanations",
                           "A person approves every model change in a reviewed pull request"],
                 "evidence": ["docs/governance.md", "docs/model_card.md"]})
@@ -774,7 +781,7 @@ def page_overview(d, items):
             WARN if full and full["dataset_drift"] else (PASS if full else MISSING),
             "Share of the 21 model inputs whose distribution moved away from the training data. Dataset drift at ≥ 30%."),
         kpi("Model version", f"v{info['model_version']}" if info else "—", "champion in the MLflow registry", PASS if info else MISSING,
-            "Version served by the live API. v3 exists as a reviewed challenger."),
+            "Version served by the live API." + (" v2 is kept for rollback." if served_version(d) == "3" else " v3 exists as a reviewed challenger.")),
         kpi("Last training", nice_date(training.get("date"))[:11] if training else "—", "challenger v3 trained" if training else "not available", INFO if training else MISSING,
             "Most recent model training run recorded in reports/retraining/training.json."),
         kpi("Experiments", str(len(runs)) if runs else str(len(d.get("models") or [])), "MLflow runs" if runs else "models compared",
@@ -786,7 +793,7 @@ def page_overview(d, items):
         or empty_state("Nothing needs review", "All stages passed.")
     events = []
     if info and info.get("export_date"):
-        events.append((info["export_date"], "Champion v2 exported for serving", "registry"))
+        events.append((info["export_date"], f"Champion v{info['model_version']} exported for serving", "registry"))
     if training.get("date"):
         events.append((training["date"], "Challenger v3 trained on 2017–18 + 2021–23 data", "experiments"))
     if full and full.get("date"):
@@ -907,7 +914,20 @@ def gate_card(label, value, limit, lower_is_better=False, scale=1.0, note=""):
             f'<span class="bar-fill" style="width:{fill:.1f}%"></span><span class="bar-mark" style="left:{mark:.1f}%" data-tip="Threshold {limit:.2f}"></span></div></div>')
 
 
-def fairlearn_card(reports):
+def served_version(d) -> str:
+    """Model version in models/model_info.json, i.e. the one baked into the served image."""
+    return str((d.get("model_info") or {}).get("model_version", "2"))
+
+
+def version_labels(d) -> dict:
+    """Role-aware labels for the two compared models (v2 and v3)."""
+    if served_version(d) == "3":
+        return {"champion": "v2 (rollback)", "challenger": "v3 (served)"}
+    return {"champion": "Champion v2", "challenger": "Challenger v3"}
+
+
+def fairlearn_card(reports, labels_by_model=None):
+    model_names = labels_by_model or {"champion": "Champion v2", "challenger": "Challenger v3"}
     labels = {"1": "Men", "2": "Women"}
     models = ("champion", "challenger")
     tables = []
@@ -941,9 +961,9 @@ def fairlearn_card(reports):
         )
         tables.append(
             f'<details{" open" if not tables else ""}><summary>{period} holdout</summary>'
-            f'<p>Recall gaps (champion then challenger): {gaps}.</p>'
+            f'<p>Recall gaps (v2 then v3): {gaps}.</p>'
             '<div class="table-wrap"><table><thead><tr><th rowspan="2" scope="col">Group</th>'
-            '<th colspan="5" scope="colgroup">Champion v2</th><th colspan="5" scope="colgroup">Challenger v3</th></tr>'
+            f'<th colspan="5" scope="colgroup">{esc(model_names["champion"])}</th><th colspan="5" scope="colgroup">{esc(model_names["challenger"])}</th></tr>'
             f'<tr>{headers}{headers}</tr></thead>'
             f'<tbody>{"".join(rows)}</tbody></table></div></details>'
         )
@@ -1020,7 +1040,8 @@ def aif360_card(report):
                 takeaway=takeaway.strip(), anchor="aif360")
 
 
-def shap_card(reports):
+def shap_card(reports, labels_by_model=None):
+    model_names = labels_by_model or {"champion": "Champion v2", "challenger": "Challenger v3"}
     if not all(reports.get(model) for model in ("champion", "challenger")):
         return ""
     champion, challenger = (reports[model] for model in ("champion", "challenger"))
@@ -1031,18 +1052,18 @@ def shap_card(reports):
             scores[model_index] = feature["mean_absolute_shap"]
     ranked = sorted(values.items(), key=lambda item: max(value or 0 for value in item[1]), reverse=True)
     rows = [(feature.replace("_", " "), scores) for feature, scores in ranked]
-    series = [("Champion v2", "s-navy"), ("Challenger v3", "s-indigo")]
+    series = [(model_names["champion"], "s-navy"), (model_names["challenger"], "s-indigo")]
     table_rows = "".join(f'<tr><th scope="row">{esc(feature)}</th>'
                          f'<td class="num">{fmt(scores[0])}</td><td class="num">{fmt(scores[1])}</td></tr>'
                          for feature, scores in rows)
     body = (hbar_chart(rows[:10], series, row_h=44) + legend(series)
             + '<details><summary>All feature values</summary><div class="table-wrap"><table>'
-            '<thead><tr><th scope="col">Feature</th><th scope="col">Champion v2</th>'
-            '<th scope="col">Challenger v3</th></tr></thead>'
+            f'<thead><tr><th scope="col">Feature</th><th scope="col">{esc(model_names["champion"])}</th>'
+            f'<th scope="col">{esc(model_names["challenger"])}</th></tr></thead>'
             f'<tbody>{table_rows}</tbody></table></div></details>')
     return card("SHAP feature importance", body,
                 f'Top 10 inputs by mean absolute SHAP in {champion["units"]}, from '
-                f'{champion["sample_rows"]:,} champion and {challenger["sample_rows"]:,} challenger examples. '
+                f'{champion["sample_rows"]:,} v2 and {challenger["sample_rows"]:,} v3 examples. '
                 'Larger values indicate greater influence on the model score.',
                 anchor="shap")
 
@@ -1085,7 +1106,7 @@ def page_performance(d):
               f'<div class="cm-c good" data-tip="True positives"><b class="mono">{tp:,}</b><span>Caught</span><small class="mono">{share(tp)}</small></div></div>'
               f'<p class="note">Derived from the saved test-set counts ({n:,} people, {pos} at risk), recall and precision.</p>')
         blocks.append('<div class="grid-2">' + card(
-            "Confusion matrix", cm, "Champion v2 at threshold 0.5.",
+            "Confusion matrix", cm, f"Served champion v{served_version(d)} at threshold 0.5, original 2017–18 test set.",
             takeaway=f"It catches {tp} of {pos} at-risk people ({tp / pos:.1%}) and misses {fn}, at the cost of {fp} false alarms — a trade-off we accept for an awareness tool.")
             + card("Class balance", '<div class="center">' + donut([("At risk", pos, "s-crit"), ("Not at risk", n - pos, "s-slate")], f"{pos / n:.1%}", "at risk")
                    + legend([("At risk", "s-crit"), ("Not at risk", "s-slate")]) + "</div>", "Test cohort.",
@@ -1096,7 +1117,7 @@ def page_performance(d):
                              [float(m["roc_auc"]), float(m["recall"]), float(m["precision"]), float(m["f1"])]) for m in models],
                            [("ROC-AUC", "s-teal"), ("Recall", "s-slate"), ("Precision", "s-slate2"), ("F1", "s-slate3")], row_h=46, label_w=180)
         rows = "".join(f'<tr class="{"champion-row" if m is champ else ""}"><td>{esc(m["model"])}'
-                       + (' <span class="badge-champ">Champion v2</span>' if m is champ else "") + "</td>"
+                       + (' <span class="badge-champ">Phase 2 winner (v2)</span>' if m is champ else "") + "</td>"
                        + "".join(f'<td class="num" data-v="{float(m[k]):.4f}">{fmt(m[k])}</td>' for k in ("roc_auc", "recall", "precision", "f1", "accuracy"))
                        + "</tr>" for m in models)
         table = (f'<div class="table-wrap"><table class="sortable"><thead><tr><th>Model</th><th class="num" data-sort>ROC-AUC</th><th class="num" data-sort>Recall</th>'
@@ -1129,7 +1150,9 @@ def page_performance(d):
                      takeaway=f"Predicted risks run slightly high at the top end, but the Brier score of {fmt(q['values']['brier_score'])} is within the 0.20 limit.")
     if imgs:
         blocks.append(f'<div class="grid-2">{imgs}</div>')
-    blocks.extend((fairlearn_card(d.get("fairlearn", {})), aif360_card(d.get("aif360")), shap_card(d.get("shap", {}))))
+    labels_by_model = version_labels(d)
+    blocks.extend((fairlearn_card(d.get("fairlearn", {}), labels_by_model), aif360_card(d.get("aif360")),
+                   shap_card(d.get("shap", {}), labels_by_model)))
     return "".join(blocks)
 
 
@@ -1248,7 +1271,7 @@ def page_drift(d):
                           ("Precision", [q["values"]["precision"], perf["precision"]]), ("Brier score", [q["values"]["brier_score"], perf["brier"]])],
                          [("2017–18 test", "s-navy"), ("2021–23 data", "s-indigo")], row_h=44, label_w=120)
         out.append(card("Degradation check", deg + legend([("2017–18 test set", "s-navy"), ("2021–23 production data", "s-indigo")]),
-                        "Unchanged champion v2 on newer labelled data.",
+                        "v2, the champion at the time, unchanged on newer labelled data.",
                         takeaway=f"On newer data ROC-AUC falls from {fmt(q['values']['roc_auc'])} to {fmt(perf['roc_auc'])} and recall from {fmt(q['values']['recall'])} to {fmt(perf['recall'])} — degraded but still above the 0.80 floor."))
     alerts = ""
     sens = {b["batch"]: b for b in (d.get("sensitivity") or {}).get("batches", [])}
@@ -1341,7 +1364,7 @@ def page_registry(d):
             ch, cl = comp["champion"].get(holdout, {}), comp["challenger"].get(holdout, {})
             rows += (f'<tr><td>{esc(holdout.replace("-", "–"))}</td><td class="num">{ch.get("n", 0):,}</td><td class="num">{fmt(ch.get("roc_auc"))}</td><td class="num">{fmt(cl.get("roc_auc"))}</td>'
                      f'<td class="num">{fmt(ch.get("recall"))}</td><td class="num">{fmt(cl.get("recall"))}</td><td class="num">{fmt(ch.get("brier"))}</td><td class="num">{fmt(cl.get("brier"))}</td></tr>')
-        out.append(card("Champion v2 vs challenger v3", f'<div class="table-wrap"><table><thead><tr><th>Holdout</th><th class="num">People</th><th class="num">ROC-AUC v2</th><th class="num">ROC-AUC v3</th>'
+        out.append(card("v2 vs v3 on the same people", f'<div class="table-wrap"><table><thead><tr><th>Holdout</th><th class="num">People</th><th class="num">ROC-AUC v2</th><th class="num">ROC-AUC v3</th>'
                                                         f'<th class="num">Recall v2</th><th class="num">Recall v3</th><th class="num">Brier v2</th><th class="num">Brier v3</th></tr></thead><tbody>{rows}</tbody></table></div>',
                         "Both models on the same held-out people."))
     if promo:
@@ -1352,10 +1375,18 @@ def page_registry(d):
                   (f"ROC-AUC on 2021–23 ≥ champion − {r.get('new_auc_tolerance', 0.01)}", (vals.get("challenger_new_auc") or 0) >= (vals.get("champion_new_auc") or 1) - r.get("new_auc_tolerance", 0.01)),
                   (f"ROC-AUC on 2017–18 ≥ {r.get('old_auc_floor', 0.8)}", (vals.get("challenger_old_auc") or 0) >= r.get("old_auc_floor", 0.8))]
         items = "".join(f'<li><span class="status-chip {PASS if ok else FAIL}">{SYMBOL[PASS if ok else FAIL]}</span>{esc(text)}</li>' for text, ok in checks)
-        decision = (f'<div class="decision"><strong>Team decision: keep v2 as champion</strong><span>{esc(d["approval"])}</span></div>' if d.get("approval")
-                    else '<div class="decision pending"><strong>Release decision pending</strong></div>')
+        first = f'First review, 28 Nov 2026: keep v2 — approved by {d["approval"]}' if d.get("approval") else "First review: keep v2"
+        if served_version(d) == "3":
+            pending = (d.get("v3_release") or {}).get("pending")
+            decision = (f'<div class="decision{" pending" if pending else ""}"><strong>Released: v3 serves since 1 Dec 2026; v2 kept for rollback</strong>'
+                        f'<span>{esc(first)}.</span><span>{"v3 release reason and approvals: to be recorded in governance.md." if pending else "v3 release recorded in governance.md."}</span></div>')
+        elif d.get("approval"):
+            decision = f'<div class="decision"><strong>Team decision: keep v2 as champion</strong><span>{esc(d["approval"])}</span></div>'
+        else:
+            decision = '<div class="decision pending"><strong>Release decision pending</strong></div>'
         out.append(card("Promotion review", f'<ul class="checklist">{items}</ul>{decision}',
-                        "The rule makes v3 eligible; people decide. v3 loses about 2 points of recall on the original population."))
+                        "The rule makes v3 eligible; people decide. v3 loses about 2 points of recall on the original population"
+                        + (" and was released on 1 Dec 2026 with v2 kept for rollback." if served_version(d) == "3" else ".")))
     return "".join(out)
 
 

@@ -77,7 +77,7 @@ a false alarm."
 | Code, configs, tests | Git / GitHub | commits, tags `data-v1`, `phase2-review`, `phase3-review` |
 | Raw and processed data, splits | DVC on DagsHub | `dvc.lock` fingerprints (md5) per stage; tag `data-v1` |
 | Training runs | MLflow on DagsHub | run IDs with parameters, metrics, Git commit and data version |
-| Models | MLflow Model Registry | `cardiometabolic-risk-model` **v1**, **v2 = `champion`**, **v3 = `challenger`** |
+| Models | MLflow Model Registry | `cardiometabolic-risk-model` **v1**, **v2 = `rollback`**, **v3 = `champion`** (released 1 Dec 2026) |
 | Served model file | DVC | `models/model.skops` + `models/model_info.json` (version, source run, features, threshold, metrics) |
 | Deployable images | GHCR | one Docker image per Git commit |
 | Running service | Render + `/model-info` | live model version and the exact deployed commit |
@@ -85,12 +85,12 @@ a false alarm."
 | Registry version | Alias | Source run | Meaning |
 | --- | --- | --- | --- |
 | v1 | — | `077b7781` | first registration of the Phase 2 Logistic Regression run |
-| v2 | `champion` | `077b7781` | same run, registered with the release metadata; served in production |
-| v3 | `challenger` | `893b1b05` | retrained in Phase 3 on original + later data; reviewed, not promoted |
+| v2 | `rollback` | `077b7781` | same run, registered with the release metadata; served until 1 Dec 2026, now the rollback version |
+| v3 | `champion` (also still `challenger`) | `893b1b05` | retrained in Phase 3 on original + later data; first review kept v2 (28 Nov); released and served since 1 Dec 2026 |
 
 **Show it.** DagsHub → Models → `cardiometabolic-risk-model` (three versions, the two
 aliases); the live `https://health-wellness-api.onrender.com/model-info`
-(`model_version: 2`, `source_run_id`, `service_git_commit`); the registry table on the
+(`model_version: 3`, `source_run_id`, `service_git_commit`); the registry table on the
 pipeline dashboard (`--registry`).
 
 **Why we version (the justification).**
@@ -114,14 +114,27 @@ Two dashboards, each for its job:
 
 | Dashboard | Shows | How to open |
 | --- | --- | --- |
-| **MLOps Pipeline Dashboard** | every stage: data → validation → training → registry → quality gate → CI/CD → deployment → monitoring → degradation → trigger → challenger → governance | `python -m scripts.build_pipeline_dashboard --live --registry` → open `reports/pipeline_dashboard/index.html`; also built on every CI run (artifact `mlops-pipeline-dashboard`) |
+| **MLOps Pipeline Dashboard** | every stage: data → validation → training → registry → quality gate → CI/CD → deployment → monitoring → degradation → trigger → challenger → governance | **Best for the demo:** `python -m scripts.build_pipeline_dashboard --live --registry --serve` → `http://127.0.0.1:8050` (Refresh rebuilds the data). Or build the file: `python -m scripts.build_pipeline_dashboard --live --registry` → `reports/pipeline_dashboard/index.html`. Also built on every CI run (artifact `mlops-pipeline-dashboard`) |
 | **Grafana** | the live service: requests, error rate, latency p50/p95, predictions by band, average score, score heatmap, model version | `docker compose up` → `http://localhost:3000` |
 
-Each pipeline-dashboard card shows a status (pass / attention / fail / info), the
-headline numbers and the evidence file it was read from, so every number can be
-checked. With `--live` it calls the live API's `/health` and `/model-info`; with
-`--registry` it reads the model versions and aliases from MLflow. It also has the
-seven-model comparison, the registry table and the drift/trigger table per batch.
+The pipeline dashboard is a monitoring app with a sidebar and ten pages, each built
+only from evidence the project produces:
+
+| Page | Shows |
+| --- | --- |
+| Overview | pipeline status, ROC-AUC, recall, data quality, drift, model version, last training, experiments; stages needing review; recent activity |
+| Pipeline | the 12-stage flow, stage cards with evidence links (filter by status), the DVC stages from `dvc.yaml` |
+| Data quality | checks per table, missing values per column, training vs production missingness, check types, searchable feature-level checks |
+| Model performance | six metrics, confusion matrix, class balance, 7-model comparison (sortable), recall by group, ROC and calibration curves |
+| Drift monitoring | trend over production batches, feature × dataset drift heatmap, input distances, degradation, alerts and trigger decisions, drift demo, Grafana snapshot |
+| Experiments | MLflow runs with parameters, durations and train vs test ROC-AUC; the retraining run |
+| Model registry | v1 / v2 rollback / v3 champion, v2 vs v3 on both holdouts, promotion checklist and the release decisions |
+| CI/CD | workflow jobs, recent GitHub Actions runs with durations, live deployment |
+| Reports, Settings | evidence files and local Evidently reports; theme and data-source details |
+
+With `--live` it calls the live API and the GitHub Actions API; with `--registry` it
+reads model versions and runs from MLflow. Missing evidence is shown as an empty
+state, never as an invented number.
 
 **What to say.** "This page is the whole pipeline on one screen. Each card reads the
 real report from the repository — validation, comparison, quality gate, registry,
@@ -141,7 +154,7 @@ and the drift we detected. Grafana is the second view, for the live service."
 | Change control | protected `main`: PR + one approval + required CI checks; thresholds change only by a reviewed decision |
 | Quality gate | hard rules (ROC-AUC ≥ 0.80, recall ≥ 0.75, +0.20 over Dummy, no leakage) block weaker models |
 | Human release approval | the trigger and promotion rule only make a model *eligible*; promotion needs a team decision in a reviewed PR |
-| Recorded decision | keep v2, v3 stays challenger — approved by all four members on 28 November 2026 |
+| Recorded decisions | 28 Nov 2026: keep v2 (approved by all four). 1 Dec 2026: v3 released through PR #60, v2 kept for rollback — reason and approvals to be added in governance.md |
 | Fairness and explainability | subgroup recall (Fairlearn) and SHAP on every candidate; weaknesses kept in issue #25 |
 | Privacy | no names or IDs in logs; request logs never contain health inputs; production would add access control and retention |
 | Audit trail | Git history, MLflow runs, DVC fingerprints, CI runs and artifacts, commit-tagged images |

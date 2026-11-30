@@ -1,14 +1,14 @@
-# Model card: cardiometabolic-risk-model v2
+# Model card: cardiometabolic-risk-model v3 (served) · v2 (rollback)
 
 ## Model details
 
-- **Name / version:** cardiometabolic-risk-model / 2 (registered champion).
+- **Name / version:** cardiometabolic-risk-model / **3** (served champion since 1 December 2026). Version 2, the previous champion, is kept as the `rollback` alias.
 - **Type:** scikit-learn Logistic Regression pipeline with median imputation and
   standardization for numeric features, most-frequent imputation and one-hot
   encoding for categorical features; 21 input features.
 - **Owner:** Health and Wellness MLOps team; Rhea (Person 3) maintains model quality.
-- **Card updated:** 2026-11-22 (Phase 3 governance review). **Artifact export:** 2026-11-03.
-- **Source run:** `077b778198d448628bf29fbf8c4fd9e6`.
+- **Card updated:** 2026-12-01 (v3 release). **Artifact export:** v3 on 2026-11-30; v2 on 2026-11-03.
+- **Source run:** v3 `893b1b05690d4870ba99b0628355395f` (2017–18 training data plus 80% of 2021–23); v2 `077b778198d448628bf29fbf8c4fd9e6`.
 - **Provenance:** `models/model_info.json`; the champion artifact is versioned
   through DVC, not stored in this change.
 
@@ -36,6 +36,29 @@ not a contemporaneous clinical measurement or future event label.
 Features exclude `seqn`, `cardiometabolic`, all six target components, `hba1c`,
 and `diet_quality`, using the shared `EXCLUDE` set. Numeric missing values
 are imputed inside the fitted pipeline; the champion is not refitted by the gate.
+
+## Release update — 1 December 2026
+
+Version 3 was exported and deployed through [PR #60](https://github.com/Rishi799/health-wellness-mlops/pull/60)
+(service commit `e8e7142`). Its regenerated [quality report](../reports/model_quality.json),
+on the same 1,108 original test rows at threshold 0.5:
+
+| Overall metric | v3 (served) | v2 (rollback) | Agreement |
+| --- | --- | --- | --- |
+| ROC-AUC | 0.8495 | 0.8502 | >= 0.80; hard check |
+| Recall | 0.8062 | 0.8270 | >= 0.75; hard check |
+| Precision | 0.5521 | 0.5494 | Descriptive |
+| ROC-AUC improvement over dummy | 0.3495 | 0.3502 | >= 0.20; hard check |
+| Brier score | 0.1608 | 0.1617 | Warning when > 0.20 |
+| Age 20–39 recall | 0.1765 (3/17) | 0.1176 (2/17) | Warning when < 0.60 |
+
+On the later 2021–23 holdout v3 has ROC-AUC 0.8457, recall 0.8191, precision 0.5056
+and Brier 0.1658. The intended use, limitations and risk bands below apply
+unchanged to v3. The young-adult limitation (issue #25) remains open. The team's
+reason for the release and the approvals are recorded in
+[governance.md](governance.md#release-decision--v3-released-1-december-2026).
+Sections below dated before 1 December describe version 2 as the champion at
+that time.
 
 ## Metrics and quality gate
 
@@ -92,7 +115,7 @@ only after a team decision.
 
 ## Phase 3 evaluation and challenger review — 21 November 2026
 
-The served champion is still version 2. Its later-cycle evaluation now uses 7,783 adult records with 1,936 positive labels; all were unseen during its fitting. The unchanged champion achieves ROC-AUC 0.8248, recall 0.7846, precision 0.4848 and Brier 0.1759 on that full cohort. Eight of 21 input distributions drift relative to the original training data. All six ordinary later-cycle batches cross the fixed drift trigger; an identical-data negative control produces no trigger.
+At the time of this review the served champion was version 2. Its later-cycle evaluation now uses 7,783 adult records with 1,936 positive labels; all were unseen during its fitting. The unchanged champion achieves ROC-AUC 0.8248, recall 0.7846, precision 0.4848 and Brier 0.1759 on that full cohort. Eight of 21 input distributions drift relative to the original training data. All six ordinary later-cycle batches cross the fixed drift trigger; an identical-data negative control produces no trigger.
 
 For challenger comparison, the later cohort is separately split 6,226/1,557 with stratification and seed 42. Only the later training portion joins the 4,428 original training rows. Both holdouts remain disjoint from fitting and preprocessing. The full later cohort contains candidate fitting rows and is therefore not used as a candidate test set.
 
@@ -173,13 +196,14 @@ champion while the team considers the old-population recall decrease and
 persistent young-adult limitation. Numerical `promote: true` only establishes
 eligibility. The decision records version 3 as `challenger`, with review
 required and no champion-alias change; this document does not approve promotion.
+**Update, 1 December 2026:** version 3 has since been released, with version 2 kept for rollback; see [governance.md](governance.md#release-decision--v3-released-1-december-2026).
 Follow [issue #25](https://github.com/Rishi799/health-wellness-mlops/issues/25)
 for the young-adult investigation and do not treat modest point-estimate
 improvements as resolution. Lower thresholds or a `told_high_bp` ablation would
 be new experiments requiring training-only validation and team review.
 
-The current main branch still awaits Niranjan's prediction-log/metrics/dashboard
-integration. Offline drift/performance reports and the existing CI quality step
+Niranjan's prediction log, Prometheus metrics and Grafana dashboard are merged,
+and Grafana Cloud reads the live API's password-protected `/metrics`. Offline drift/performance reports and the existing CI quality step
 are implemented; a scheduled live monitoring loop, log access/retention controls
 and alert routing are not verified. Use public de-identified survey or synthetic
 demo inputs until real-user data handling is explicitly reviewed. Never use

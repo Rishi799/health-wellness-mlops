@@ -13,8 +13,8 @@ page fixes the order, the hand-offs, the preparation and the fallback plan.
 
 **Review deliverables:** the four items the review asks for (induced drift, model
 versioning, the complete pipeline dashboard, governance) are mapped to demo steps
-in [phase3-deliverables.md](phase3-deliverables.md). Show the pipeline dashboard
-(`reports/pipeline_dashboard/index.html`) in the opening and run
+in [phase3-deliverables.md](phase3-deliverables.md). Show the public pipeline dashboard
+(https://rishi799.github.io/health-wellness-mlops/) in the opening and run
 `python -m scripts.drift_demo` during Rishabh's segment.
 
 **Hand-offs:** all three segment scripts already follow this order — Niranjan
@@ -31,7 +31,8 @@ over to Rhea; Rhea hands back to Rishi.
   API*), Prometheus targets `http://localhost:9090/targets`, the live API
   `https://health-wellness-api.onrender.com/health` (wakes the free server),
   GitHub Actions (latest green CI run with the `monitoring-report` artifact),
-  DagsHub MLflow models page (v2 `champion`, v3 `challenger`).
+  DagsHub MLflow models page (v3 `champion`, v2 `rollback`), and the public
+  Grafana Cloud dashboard (button on the dashboard's Drift monitoring page).
 - **Slides:** `MediSentinel_Presentation.pptx` (16 slides) as the backbone.
 - Close chats and any window showing `.env`, tokens or `.dvc/config.local`.
 
@@ -39,7 +40,7 @@ over to Rhea; Rhea hands back to Rishi.
 
 Slides 1, 5 and 8.
 
-> "In Phase 2 we put our champion model — Logistic Regression, version 2 — into
+> "In Phase 2 we put our first champion model — Logistic Regression, version 2 — into
 > production on Render, with tests, a quality gate and CI/CD. Phase 3 answers
 > the next question: once the model is live, how do we know it is still good,
 > and what do we do when it is not?
@@ -68,13 +69,16 @@ Slides 10, 13 and 15, then GitHub Actions.
 >
 > Overall: our champion still holds ROC-AUC 0.825 on the later population, above
 > our 0.80 floor, though recall fell from 0.827 to 0.785 and 8 of 21 inputs
-> drifted. The trigger fired, a challenger was trained and compared, and we kept
-> version 2 because the challenger loses about two points of recall on the
-> original population.
+> drifted. The trigger fired and a challenger, version 3, was trained and
+> compared. Our first review on 28 November kept version 2, because version 3
+> loses about two points of recall on the original population. On 1 December
+> the team released version 3, which is stronger on the newer population, and
+> kept version 2 ready as the rollback image.
 >
 > We report our limits openly: young adults are still poorly detected, labels
 > are self-reported, the 30% drift rule is too sensitive at this batch size, and
-> Grafana runs locally. Thank you — we are happy to take questions."
+> the prediction log on the free server is not permanent storage. Thank you — we
+> are happy to take questions."
 
 ## Fallback plan
 

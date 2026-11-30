@@ -9,6 +9,8 @@ An end-to-end MLOps project that produces an educational cardiometabolic awarene
 
 **Live API:** https://health-wellness-api.onrender.com — interactive docs at [`/docs`](https://health-wellness-api.onrender.com/docs), health at [`/health`](https://health-wellness-api.onrender.com/health). The free instance sleeps after about 15 minutes idle; the first request can take up to a minute.
 
+**Pipeline dashboard:** https://rishi799.github.io/health-wellness-mlops/ — every stage from data to governance, rebuilt on each merge and every 6 hours, with live API and CI status. **Live service metrics:** [public Grafana Cloud dashboard](https://steadyoctopus1081.grafana.net/public-dashboards/d90b99e7c0fd4157ad03bf3cb3ba33b0).
+
 | | |
 | --- | --- |
 | Course | AI252TA Machine Learning Operations — Topic 27 |
@@ -54,7 +56,8 @@ Columns that must **not** be used as model features (data leakage): `seqn`, the 
 ```
 compare_models.py ─► MLflow Model Registry ─► export_model.py ─► Docker image ─► Render
  (7 models)           cardiometabolic-risk-model   models/model.skops    (GHCR)        public API
-                      alias champion → v2          (tracked by DVC)
+                      alias champion → v3          (tracked by DVC)
+                      alias rollback → v2
 ```
 
 ### Model comparison
@@ -94,14 +97,18 @@ More examples: [`docs/api_examples.md`](docs/api_examples.md).
 
 | Rule | Limit | Value | Result |
 | --- | --- | --- | --- |
-| ROC-AUC | ≥ 0.80 | 0.850 | PASS |
-| Recall (threshold 0.5) | ≥ 0.75 | 0.827 | PASS |
+Values for the served champion, **version 3**, on the original 2017–18 test set (1,108 adults). Version 2, the previous champion, scored ROC-AUC 0.850 and recall 0.827 on the same people.
+
+| Rule | Limit | Value | Result |
+| --- | --- | --- | --- |
+| ROC-AUC | ≥ 0.80 | 0.850 (0.8495) | PASS |
+| Recall (threshold 0.5) | ≥ 0.75 | 0.806 | PASS |
 | Improvement over Dummy | ≥ 0.20 | 0.350 | PASS |
 | No leakage · input contract · artifact features | true | true | PASS |
-| Brier score (warning) | ≤ 0.20 | 0.162 | PASS |
-| Subgroup recall (warning) | ≥ 0.60 | 0.118 for ages 20–39 | WARN |
+| Brier score (warning) | ≤ 0.20 | 0.161 | PASS |
+| Subgroup recall (warning) | ≥ 0.60 | 0.176 for ages 20–39 | WARN |
 
-Known limitation: only 2 of 17 at-risk adults aged 20–39 are detected; predicted probabilities are over-estimated at the high end. A low score must not be used to dismiss symptoms.
+Known limitation: only 3 of 17 at-risk adults aged 20–39 are detected (2 of 17 with v2); predicted probabilities are over-estimated at the high end. A low score must not be used to dismiss symptoms.
 
 ### CI/CD (GitHub Actions)
 | Workflow | When | What it does |
@@ -118,7 +125,7 @@ Python 3.11 · pandas · scikit-learn · XGBoost · Pandera · pytest · FastAPI
 
 ## Phase 3: production monitoring and challenger review
 
-Rishabh's merged implementation includes the later-cycle DVC pipeline, six reproducible batches and one synthetic stress batch, local traffic replay, Evidently input and prediction drift, labelled degradation evaluation, the three-rule trigger, challenger training and comparison, Fairlearn and SHAP. Candidate version **3** has alias `challenger` and the served champion is version **2**. See the [Phase 3 report](docs/phase3-report.md) for the review history.
+Rishabh's merged implementation includes the later-cycle DVC pipeline, six reproducible batches and one synthetic stress batch, local traffic replay, Evidently input and prediction drift, labelled degradation evaluation, the three-rule trigger, challenger training and comparison, Fairlearn and SHAP. Version **3** was retrained in Phase 3 and, after the review below, released as the served champion on 1 December 2026 ([PR #60](https://github.com/Rishi799/health-wellness-mlops/pull/60), deployed commit `e8e7142`). Version **2** is kept as the `rollback` alias and image. See the [Phase 3 report](docs/phase3-report.md) for the review history and [governance.md](docs/governance.md#release-decision--v3-released-1-december-2026) for the release record.
 
 ```mermaid
 flowchart LR
@@ -136,12 +143,12 @@ Full later-cycle monitoring finds **8/21 drifting inputs**, ROC-AUC **0.8248**, 
 
 Both models are compared on the same held-out participants:
 
-| Holdout | Champion ROC-AUC | Challenger ROC-AUC | Champion recall | Challenger recall |
+| Holdout | v2 ROC-AUC | v3 ROC-AUC | v2 recall | v3 recall |
 | --- | ---: | ---: | ---: | ---: |
 | 2017–2018, n=1,108 | 0.8502 | 0.8495 | 0.8270 | 0.8062 |
 | 2021–2023, n=1,557 | 0.8401 | 0.8457 | 0.8191 | 0.8191 |
 
-The numerical eligibility rules pass, but the candidate detects only **3/14** positive young adults on the later holdout and original-holdout recall decreases. This requires release review. The candidate has not been deployed.
+The numerical eligibility rules pass. The team first kept v2 (28 November) because original-holdout recall decreases and v3 detects only **3/14** positive young adults on the later holdout. Version 3 was then released on 1 December 2026 with v2 retained for rollback; both limitations still apply to the served model.
 
 The 21 November audit independently reproduced the saved metrics, verified data/model fingerprints and disjoint participants, validated all 9,081 batch payloads, and replayed the complete first batch locally: **1,298 HTTP 200**, with **five expected 422s** in a separate invalid-input run. The local suite passes **256 tests** after the audit safeguards.
 
@@ -154,9 +161,9 @@ The 26 November live rehearsal replayed 1,298 successful predictions through Com
 | Deliverable | How to show it |
 | --- | --- |
 | Induce drift and show detection | `python -m scripts.drift_demo` (live through the API; `--offline` without Docker): baseline traffic 5/21 features drift, no retrain; induced drift 16/21 + prediction drift, retrain requested |
-| Model versioning and why | MLflow registry v1 · v2 `champion` · v3 `challenger`; DVC data versions; GHCR image per commit; Git release tags; live `/model-info` |
-| Complete MLOps pipeline dashboard | `python -m scripts.build_pipeline_dashboard --live --registry` → `reports/pipeline_dashboard/index.html` (12 stages, each read from its evidence file; also a CI artifact) plus Grafana for the live service |
-| Governance and its justification | [governance.md](docs/governance.md): owners, reviewed changes, quality gate, human release approval (keep v2, approved 28 Nov 2026), fairness, privacy, audit trail, rollback |
+| Model versioning and why | MLflow registry v1 · v2 `rollback` · v3 `champion`; DVC data versions; GHCR image per commit; Git release tags; live `/model-info` |
+| Complete MLOps pipeline dashboard | Public: https://rishi799.github.io/health-wellness-mlops/ (built by the Dashboard workflow). Locally: `python -m scripts.build_pipeline_dashboard --live --registry --serve` → http://127.0.0.1:8050 (ten-page monitoring app; Refresh rebuilds the data), or without `--serve` → `reports/pipeline_dashboard/index.html` (12 stages, each read from its evidence file; also a CI artifact) plus Grafana for the live service |
+| Governance and its justification | [governance.md](docs/governance.md): owners, reviewed changes, quality gate, human release decisions (keep v2 on 28 Nov 2026; v3 released 1 Dec 2026 with v2 as rollback), fairness, privacy, audit trail, rollback |
 
 ## Setup & Quickstart
 
