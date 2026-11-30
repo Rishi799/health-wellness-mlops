@@ -1,5 +1,6 @@
 """Offline-compatible unit and integration tests for the six Prometheus API metrics."""
 
+import base64
 import json
 import logging
 import math
@@ -196,6 +197,13 @@ def isolated_log_path(tmp_path, monkeypatch):
     if fh is not None:
         fh.close()
         api._prediction_logger._file = None
+
+
+@pytest.fixture(autouse=True)
+def isolate_metrics_auth_env(monkeypatch):
+    """Ensure METRICS_USER and METRICS_PASSWORD never leak from host or prior tests."""
+    monkeypatch.delenv("METRICS_USER", raising=False)
+    monkeypatch.delenv("METRICS_PASSWORD", raising=False)
 
 
 @pytest.fixture
@@ -858,3 +866,213 @@ class TestPredictionMetricsLoggerAndPrivacy:
                     assert "109.5" not in label_value
                     assert "173.4" not in label_value
                     assert "current" not in label_value
+
+
+# ---------------------------------------------------------------------------
+# 6. Optional Basic Authentication for /metrics
+# ---------------------------------------------------------------------------
+
+
+class TestMetricsBasicAuth:
+    """Verify optional HTTP Basic Auth on the /metrics endpoint."""
+
+    @pytest.fixture
+    def client(self, synthetic_artifact, isolated_log_path, monkeypatch):
+        """Yield an isolated TestClient with synthetic model and clean env."""
+        monkeypatch.delenv("SERVICE_GIT_COMMIT", raising=False)
+        pred = Predictor(
+            synthetic_artifact / "model.skops",
+            synthetic_artifact / "model_info.json",
+        )
+        monkeypatch.setattr(api, "predictor", pred)
+        with TestClient(api.app) as test_client:
+            yield test_client
+
+    @staticmethod
+    def _basic_header(user: str, password: str, scheme: str = "Basic") -> dict[str, str]:
+        """Build an Authorization header for HTTP Basic Auth."""
+        token = base64.b64encode(f"{user}:{password}".encode("utf-8")).decode("ascii")
+        return {"Authorization": f"{scheme} {token}"}
+
+    def test_no_auth_env_vars_metrics_accessible(self, client):
+        """Both env vars unset → /metrics returns 200 without credentials."""
+        resp = client.get("/metrics")
+        assert resp.status_code == 200
+        assert resp.headers["content-type"] == CONTENT_TYPE_LATEST
+        assert len(list(text_string_to_metric_families(resp.text))) > 0
+
+    def test_auth_configured_no_credentials_returns_401(self, client, monkeypatch):
+        """Both env vars set, no credentials supplied → 401."""
+        monkeypatch.setenv("METRICS_USER", "prom")
+        monkeypatch.setenv("METRICS_PASSWORD", "test-scrape-secret")
+        resp = client.get("/metrics")
+        assert resp.status_code == 401
+        assert resp.headers["www-authenticate"] == "Basic"
+
+    def test_auth_configured_wrong_username_returns_401(self, client, monkeypatch):
+        """Wrong username → 401."""
+        monkeypatch.setenv("METRICS_USER", "prom")
+        monkeypatch.setenv("METRICS_PASSWORD", "test-scrape-secret")
+        resp = client.get("/metrics", headers=self._basic_header("wrong", "test-scrape-secret"))
+        assert resp.status_code == 401
+        assert resp.headers["www-authenticate"] == "Basic"
+
+    def test_auth_configured_wrong_password_returns_401(self, client, monkeypatch):
+        """Wrong password → 401."""
+        monkeypatch.setenv("METRICS_USER", "prom")
+        monkeypatch.setenv("METRICS_PASSWORD", "test-scrape-secret")
+        resp = client.get("/metrics", headers=self._basic_header("prom", "wrong"))
+        assert resp.status_code == 401
+        assert resp.headers["www-authenticate"] == "Basic"
+
+    def test_auth_configured_correct_credentials_returns_200(self, client, monkeypatch):
+        """Correct credentials → 200 with valid Prometheus metrics and content type."""
+        monkeypatch.setenv("METRICS_USER", "prom")
+        monkeypatch.setenv("METRICS_PASSWORD", "test-scrape-secret")
+        resp = client.get("/metrics", headers=self._basic_header("prom", "test-scrape-secret"))
+        assert resp.status_code == 200
+        assert resp.headers["content-type"] == CONTENT_TYPE_LATEST
+        families = _app_families(resp.text)
+        assert {name: fam.type for name, fam in families.items()} == EXPECTED_PARSED_FAMILY_TYPES
+
+    def test_missing_metrics_user_fails_closed(self, client, monkeypatch):
+        """METRICS_PASSWORD set but METRICS_USER unset → 401 (fail closed)."""
+        monkeypatch.delenv("METRICS_USER", raising=False)
+        monkeypatch.setenv("METRICS_PASSWORD", "test-scrape-secret")
+        resp = client.get("/metrics")
+        assert resp.status_code == 401
+        assert resp.headers["www-authenticate"] == "Basic"
+
+        resp_empty_user = client.get(
+            "/metrics", headers=self._basic_header("", "test-scrape-secret")
+        )
+        assert resp_empty_user.status_code == 401
+        assert resp_empty_user.headers["www-authenticate"] == "Basic"
+
+    def test_missing_metrics_password_fails_closed(self, client, monkeypatch):
+        """METRICS_USER set but METRICS_PASSWORD unset → 401 (fail closed)."""
+        monkeypatch.setenv("METRICS_USER", "prom")
+        monkeypatch.delenv("METRICS_PASSWORD", raising=False)
+        resp = client.get("/metrics")
+        assert resp.status_code == 401
+        assert resp.headers["www-authenticate"] == "Basic"
+
+        resp_empty_pw = client.get("/metrics", headers=self._basic_header("prom", ""))
+        assert resp_empty_pw.status_code == 401
+        assert resp_empty_pw.headers["www-authenticate"] == "Basic"
+
+    @pytest.mark.parametrize(
+        "user,password",
+        [
+            ("", "test-scrape-secret"),
+            ("prom", ""),
+            ("", ""),
+        ],
+    )
+    def test_empty_env_vars_fail_closed(self, client, monkeypatch, user, password):
+        """Empty string credentials in env vars must fail closed."""
+        monkeypatch.setenv("METRICS_USER", user)
+        monkeypatch.setenv("METRICS_PASSWORD", password)
+
+        resp_none = client.get("/metrics")
+        assert resp_none.status_code == 401
+        assert resp_none.headers["www-authenticate"] == "Basic"
+
+        resp_matching_empty = client.get("/metrics", headers=self._basic_header(user, password))
+        assert resp_matching_empty.status_code == 401
+        assert resp_matching_empty.headers["www-authenticate"] == "Basic"
+
+    @pytest.mark.parametrize(
+        "auth_header",
+        [
+            "Bearer some-token",
+            "Basic",
+            "Basic   ",
+            "Basic !!!not-base64!!!",
+            "Basic " + base64.b64encode(b"prom:test-scrape-secret").decode("ascii") + "!",
+            "Basic " + base64.b64encode(b"\xff\xfe").decode("ascii"),
+            "Basic " + base64.b64encode(b"user-without-colon").decode("ascii"),
+        ],
+    )
+    def test_malformed_authorization_headers_return_401(
+        self, client, monkeypatch, auth_header
+    ):
+        """Malformed or non-Basic Authorization headers must return 401 cleanly."""
+        monkeypatch.setenv("METRICS_USER", "prom")
+        monkeypatch.setenv("METRICS_PASSWORD", "test-scrape-secret")
+        resp = client.get("/metrics", headers={"Authorization": auth_header})
+        assert resp.status_code == 401
+        assert resp.headers["www-authenticate"] == "Basic"
+
+    def test_utf8_credentials_colon_password_and_lowercase_scheme(self, client, monkeypatch):
+        """Non-ASCII UTF-8 credentials, colons in passwords, and 'basic' scheme work safely."""
+        monkeypatch.setenv("METRICS_USER", "prom-ü")
+        monkeypatch.setenv("METRICS_PASSWORD", "páss:word:123")
+
+        # Mismatched non-ASCII credentials must return 401, not raise TypeError.
+        bad = client.get("/metrics", headers=self._basic_header("prom-ü", "wröng"))
+        assert bad.status_code == 401
+        assert bad.headers["www-authenticate"] == "Basic"
+
+        # Matching UTF-8 credentials with colons and lowercase scheme succeed.
+        ok = client.get(
+            "/metrics",
+            headers=self._basic_header("prom-ü", "páss:word:123", scheme="basic"),
+        )
+        assert ok.status_code == 200
+        assert ok.headers["content-type"] == CONTENT_TYPE_LATEST
+
+    def test_401_includes_www_authenticate_header(self, client, monkeypatch):
+        """All 401 responses include the WWW-Authenticate: Basic header."""
+        monkeypatch.setenv("METRICS_USER", "prom")
+        monkeypatch.setenv("METRICS_PASSWORD", "test-scrape-secret")
+
+        resp_none = client.get("/metrics")
+        assert resp_none.status_code == 401
+        assert resp_none.headers["www-authenticate"] == "Basic"
+
+        resp_bad = client.get("/metrics", headers=self._basic_header("wrong", "wrong"))
+        assert resp_bad.status_code == 401
+        assert resp_bad.headers["www-authenticate"] == "Basic"
+
+    def test_other_endpoints_unaffected_by_metrics_auth(self, client, monkeypatch):
+        """Auth env vars should not affect /health, /model-info, or /predict."""
+        monkeypatch.setenv("METRICS_USER", "prom")
+        monkeypatch.setenv("METRICS_PASSWORD", "test-scrape-secret")
+        assert client.get("/health").status_code == 200
+        assert client.get("/model-info").status_code == 200
+        assert client.post("/predict", json={"age": 50, "sex": 1}).status_code == 200
+
+    def test_credentials_never_logged_and_failed_scrapes_excluded(
+        self, client, monkeypatch, caplog
+    ):
+        """Auth credentials must never be logged, and GET /metrics stays excluded from HTTP metrics."""
+        user = "grafana-scraper-user"
+        password = "ultra-secret-test-password-xyz"
+        monkeypatch.setenv("METRICS_USER", user)
+        monkeypatch.setenv("METRICS_PASSWORD", password)
+
+        before_resp = client.get("/metrics", headers=self._basic_header(user, password))
+        assert before_resp.status_code == 200
+        before = _parse_metrics(before_resp.text)
+
+        bad_header = self._basic_header(user, "wrong-password-abc")
+        good_header = self._basic_header(user, password)
+        with caplog.at_level(logging.DEBUG, logger="health_api"):
+            assert client.get("/metrics", headers=bad_header).status_code == 401
+            after_resp = client.get("/metrics", headers=good_header)
+            assert after_resp.status_code == 200
+
+        for rec in caplog.records:
+            msg = rec.getMessage()
+            assert user not in msg
+            assert password not in msg
+            assert "wrong-password-abc" not in msg
+            assert good_header["Authorization"] not in msg
+            assert bad_header["Authorization"] not in msg
+
+        after = _parse_metrics(after_resp.text)
+        assert _sum_samples(after, "api_requests_total") == _sum_samples(before, "api_requests_total")
+        assert _sum_samples(after, "api_request_latency_seconds_count") == _sum_samples(
+            before, "api_request_latency_seconds_count"
+        )

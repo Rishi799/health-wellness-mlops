@@ -320,7 +320,8 @@
       }
     ]
   },
-  "time": { "from": "now-30m", "to": "now" },
+  "description": "Real-time operational and ML prediction monitoring for the Cardiometabolic Risk Assessment API. Tracks request throughput, error rates, latency percentiles, risk-band distributions, and the serving model version.",
+  "time": { "from": "now-15m", "to": "now" },
   "timepicker": {},
   "timezone": "browser",
   "title": "Health & Wellness API",

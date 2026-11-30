@@ -9,7 +9,12 @@ This demonstration covers the **P4 monitoring contribution**: connecting live Fa
 ## Preflight checklist
 
 - Verify Docker is running. Ensure `GRAFANA_ADMIN_PASSWORD` is set in your shell or gitignored `.env` file (with no fallback default, as required by `docker-compose.yml`).
-- Start the four-service Compose stack from the repository root:
+- **Recommended**: Run the automated launcher to start, verify, and warm up the stack in one step:
+  ```bash
+  python -m scripts.monitoring_demo --no-browser
+  ```
+  This checks Docker, validates the `.env` password, starts Compose, polls API health, verifies Prometheus and Grafana, and sends 150 warm-up rows + 5 invalid requests.
+- Or start manually:
   ```bash
   docker compose up -d --build --wait
   docker compose ps
@@ -70,6 +75,13 @@ curl -s http://localhost:8000/metrics | grep -E "^(api_requests_total|prediction
 ```bash
 # Send 20 valid rows and 5 deliberate 422 validation errors
 python -m scripts.simulate_traffic --batch data/processed/test.csv --rate 5 --limit 20 --bad 5
+```
+
+### 5. Teardown
+```bash
+# Stop the stack (preserving named volumes)
+python -m scripts.monitoring_demo --stop
+# Or manually: docker compose down
 ```
 
 ---
