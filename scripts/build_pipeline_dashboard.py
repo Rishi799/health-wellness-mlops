@@ -689,9 +689,10 @@ def stepper(d, items) -> str:
             f'<p class="step-caption" id="step-caption">{esc(steps[0][4])}</p></nav>')
 
 
-def kpi(label, value, note="", status="", info=""):
+def kpi(label, value, note="", status="", info="", kid=""):
     badge = f'<span class="dot-status {status}"></span>' if status else ""
-    return (f'<div class="kpi"><div class="kpi-label">{badge}{esc(label)}{tip(info) if info else ""}</div>'
+    id_attr = f' id="{esc(kid)}"' if kid else ""
+    return (f'<div class="kpi"{id_attr}><div class="kpi-label">{badge}{esc(label)}{tip(info) if info else ""}</div>'
             f'<div class="kpi-value">{esc(value)}</div><div class="kpi-note">{esc(note)}</div></div>')
 
 
@@ -714,6 +715,30 @@ def pipeline_flow(items):
         out.append(f'<div class="flow-phase"><div class="flow-phase-label">Phase {phase} · {label}</div><div class="flow-steps">{steps}</div></div>')
     out.append("</div>")
     return "".join(out)
+
+
+def live_service_card(d) -> str:
+    """Live service tiles. Filled at build time, then kept current by the browser (see JS: live layer)."""
+    live = d.get("live") or {}
+    h, i = live.get("health") or {}, live.get("info") or {}
+    ok = h.get("status") == "healthy"
+    status = (PASS if ok else FAIL) if live else INFO
+    commit = str(i.get("service_git_commit") or "")[:7]
+    tiles = "".join([
+        kpi("API status", h.get("status", "unreachable") if live else "—", "checked at build" if live else "waiting for the browser",
+            status, "Live /health of the deployed API. The page re-checks it every 30 seconds while open.", kid="lv-status"),
+        kpi("Response time", "—", "measured from your browser", INFO,
+            "Round-trip time of the /health request from this browser, including network.", kid="lv-latency"),
+        kpi("Serving model", f"v{h['model_version']}" if h.get("model_version") else "—", str(i.get("model_name") or "cardiometabolic-risk-model"),
+            PASS if ok else INFO, "Model version the live API is serving right now.", kid="lv-model"),
+        kpi("Deployed commit", commit or "—", "service build on Render", PASS if commit else INFO,
+            "Git commit of the running API container, from /model-info.", kid="lv-commit"),
+    ])
+    spark = ('<div class="live-spark"><svg id="lv-spark" viewBox="0 0 600 64" preserveAspectRatio="none" role="img" '
+             'aria-label="Response time of the live API over this session"></svg>'
+             '<small id="lv-spark-note">Response-time history appears here while this page is open.</small></div>')
+    return card("Live service", f'<div class="kpi-grid kpi-4">{tiles}</div>{spark}',
+                "Polled from your browser every 30 s · CI runs every 2 min. Pauses while the tab is hidden.", extra_class="live-card")
 
 
 def page_overview(d, items):
@@ -767,7 +792,7 @@ def page_overview(d, items):
     events_html = "".join(f'<li><time>{esc(nice_date(t))}</time><a href="#{page}">{esc(text)}</a></li>' for t, text, page in events[:8]) \
         or "<li>" + empty_state("No dated events", "Evidence files carry no timestamps.") + "</li>"
     quick = "".join(f'<a class="quick" href="#{pid}">{icon(ic)}<span>{esc(name)}</span></a>' for pid, name, ic in NAV[1:9])
-    return (f'<div class="kpi-grid">{kpis}</div>'
+    return (f'{live_service_card(d)}<div class="kpi-grid">{kpis}</div>'
             f'{card("Pipeline", pipeline_flow(items), "Select a stage to open its evidence.")}'
             f'<div class="grid-2">{card("Needs review", attention_html, "Warnings and failures reported by the pipeline.")}'
             f'{card("Recent activity", f"<ul class=timeline>{events_html}</ul>", "From evidence-file timestamps" + (" and GitHub Actions." if d.get("ci_runs") else "."))}</div>'
@@ -965,19 +990,24 @@ def _grafana_card(d: dict) -> str:
         return ""
     parts = []
     if public_grafana:
+        url = esc(public_grafana)
         parts.append(
-            f'<div class="card-actions"><a class="btn link-btn" href="{esc(public_grafana)}" target="_blank" rel="noopener">'
+            '<ul class="grafana-facts">'
+            '<li><strong>Source</strong><span>the deployed API on Render, scraped by Grafana Cloud every minute</span></li>'
+            '<li><strong>Panels</strong><span>requests per minute, error rate, latency p50/p95, predictions by risk band, '
+            'average risk score, score histogram, serving model version</span></li>'
+            '<li><strong>Access</strong><span>public read-only link, no login needed</span></li></ul>'
+            f'<div class="card-actions"><a class="btn primary link-btn" href="{url}" target="_blank" rel="noopener">'
             f'{icon("grafana", 16)}<span>Open live Grafana Cloud dashboard</span>{icon("external", 13)}</a></div>'
         )
-        sub = (
-            "Live Grafana Cloud dashboard; local Prometheus metrics also run at http://localhost:3000 via Docker Compose."
-            if snapshot
-            else "Live public Grafana Cloud dashboard."
-        )
+        sub = "Real traffic from the live API, updating continuously in Grafana Cloud."
+        if snapshot:
+            parts.append(f'<details class="grafana-local"><summary>Earlier local Grafana run (Docker Compose, simulated traffic)</summary>'
+                         f'<figure><img src="{snapshot}" alt="Grafana dashboard with simulated production traffic" loading="lazy"></figure></details>')
     else:
         sub = "Prometheus metrics from the Docker Compose stack; open http://localhost:3000 while it runs."
-    if snapshot:
-        parts.append(f'<figure><img src="{snapshot}" alt="Grafana dashboard with simulated production traffic" loading="lazy"></figure>')
+        if snapshot:
+            parts.append(f'<figure><img src="{snapshot}" alt="Grafana dashboard with simulated production traffic" loading="lazy"></figure>')
     return card("Live service metrics (Grafana)", "".join(parts), sub)
 
 
@@ -1158,14 +1188,14 @@ def page_cicd(d):
                        f'<td class="num">{duration(r["seconds"])}</td><td><a href="{esc(r["url"])}" target="_blank" rel="noopener" aria-label="Open run">{icon("external", 15)}</a></td></tr>'
                        for r in runs)
         out.insert(0, '<div class="kpi-grid kpi-4">' + "".join([
-            kpi("Recent runs", str(len(runs)), "latest GitHub Actions runs", INFO),
-            kpi("Succeeded", f"{ok}/{len(runs)}", "of the recent runs", PASS if ok == len(runs) else WARN),
+            kpi("Recent runs", str(len(runs)), "latest GitHub Actions runs", INFO, kid="ci-k-total"),
+            kpi("Succeeded", f"{ok}/{len(runs)}", "of the recent runs", PASS if ok == len(runs) else WARN, kid="ci-k-ok"),
             kpi("Latest run", (runs[0]["conclusion"] or runs[0]["status"] or "").replace("_", " "), f"{runs[0]['name']} on {runs[0]['branch']}",
-                PASS if runs[0]["conclusion"] == "success" else WARN),
+                PASS if runs[0]["conclusion"] == "success" else WARN, kid="ci-k-latest"),
             kpi("Median duration", duration(sorted(r["seconds"] for r in runs if r["seconds"])[len([r for r in runs if r["seconds"]]) // 2]) if any(r["seconds"] for r in runs) else "—", "per run", INFO),
         ]) + "</div>")
         out.append(card("Execution history", f'<div class="table-wrap"><table><thead><tr><th>Result</th><th>Workflow</th><th>Branch</th><th>Event</th><th>Commit</th><th>Started</th>'
-                                              f'<th class="num">Duration</th><th></th></tr></thead><tbody>{rows}</tbody></table></div>', "Read from the public GitHub Actions API at build time."))
+                                              f'<th class="num">Duration</th><th></th></tr></thead><tbody id="ci-rows">{rows}</tbody></table></div>', "From the public GitHub Actions API; refreshed every 2 minutes while this page is open."))
     else:
         out.append(card("Execution history", empty_state("Runs not loaded", "Build with --live to read recent GitHub Actions runs, or open them on GitHub.")
                         + f'<p class="note"><a href="{REPO_URL}/actions" target="_blank" rel="noopener">Open GitHub Actions</a></p>'))
@@ -1173,9 +1203,10 @@ def page_cicd(d):
     if live:
         h, i = live.get("health") or {}, live.get("info") or {}
         body = (f'<dl class="facts"><div><dt>Endpoint</dt><dd><a href="{esc(live["url"])}/docs" target="_blank" rel="noopener">{esc(live["url"])}</a></dd></div>'
-                f'<div><dt>Health</dt><dd>{esc(h.get("status", "unreachable"))}</dd></div><div><dt>Model version</dt><dd>{esc(str(h.get("model_version", "—")))}</dd></div>'
-                f'<div><dt>Deployed commit</dt><dd><code>{esc(str(i.get("service_git_commit", "—"))[:7])}</code></dd></div></dl>')
-        out.append(card("Live deployment", body, "Checked when this page was built."))
+                f'<div><dt>Health</dt><dd id="dep-health">{esc(h.get("status", "unreachable"))}</dd></div><div><dt>Model version</dt><dd id="dep-model">{esc(str(h.get("model_version", "—")))}</dd></div>'
+                f'<div><dt>Deployed commit</dt><dd><code id="dep-commit">{esc(str(i.get("service_git_commit", "—"))[:7])}</code></dd></div>'
+                f'<div><dt>Last checked</dt><dd id="dep-checked">when this page was built</dd></div></dl>')
+        out.append(card("Live deployment", body, "Re-checked from your browser every 30 seconds."))
     return "".join(out)
 
 
@@ -1338,6 +1369,12 @@ code,pre{font-size:12.5px}
 .pill b{font-weight:600;color:var(--ink)}
 .dot-status{width:8px;height:8px;border-radius:50%;background:var(--missing);display:inline-block;flex:none}
 .dot-status.pass{background:var(--pass)}.dot-status.warn{background:var(--warn)}.dot-status.fail{background:var(--crit)}.dot-status.info{background:var(--slate)}
+.dot-status.live{background:var(--pass);animation:livepulse 2s infinite}.live-pill.stale .dot-status.live{background:var(--warn);animation:none}
+@keyframes livepulse{0%{box-shadow:0 0 0 0 color-mix(in srgb,var(--pass) 60%,transparent)}70%{box-shadow:0 0 0 7px transparent}100%{box-shadow:0 0 0 0 transparent}}
+@media (prefers-reduced-motion:reduce){.dot-status.live{animation:none}}
+.live-spark{margin-top:14px}.live-spark svg{display:block;width:100%;height:64px;border:1px solid var(--line);border-radius:6px;background:var(--surface)}
+.live-spark small{display:block;margin-top:6px;color:var(--ink-3);font-size:12px}.kpi.flash .kpi-value{animation:kflash 1.2s ease-out}
+@keyframes kflash{0%{color:var(--accent)}100%{color:inherit}}
 .btn{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);background:var(--surface);color:var(--ink);border-radius:6px;padding:6px 12px;font:inherit;font-size:13px;font-weight:600;cursor:pointer}
 .btn:hover{border-color:var(--slate2)}.btn[aria-busy="true"] .ic{animation:spin 1s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}
@@ -1490,7 +1527,7 @@ figure{margin:0}figure img{width:100%;border-radius:6px;border:1px solid var(--l
 .topbar{flex-wrap:nowrap}.top-right{flex-wrap:nowrap;gap:6px}.top-right .pill{padding:3px 9px}.top-right .btn{padding:5px 10px;white-space:nowrap}
 .kpi-label{flex-wrap:nowrap;white-space:nowrap;min-width:0}.kpi-label>span:not(.dot-status):not(.tipicon){overflow:hidden;text-overflow:ellipsis}.kpi-label .tipicon{margin-left:auto}
 .page-head{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;flex-wrap:wrap}
-.head-actions,.card-actions{display:flex;gap:8px;flex-wrap:wrap}.card-actions{margin-bottom:12px}.card-actions:last-child{margin-bottom:0}.link-btn{text-decoration:none}.link-btn:hover{border-color:var(--accent);color:var(--accent)}
+.head-actions,.card-actions{display:flex;gap:8px;flex-wrap:wrap}.card-actions{margin-bottom:12px}.grafana-facts{list-style:none;margin:0 0 14px;padding:0;display:grid;gap:8px}.grafana-facts li{display:grid;grid-template-columns:90px 1fr;gap:10px;font-size:13.5px}.grafana-facts strong{color:var(--ink-3);font-weight:600}.grafana-local{margin-top:14px}.grafana-local summary{cursor:pointer;color:var(--ink-3);font-size:13px;margin-bottom:10px}.card-actions:last-child{margin-bottom:0}.link-btn{text-decoration:none}.link-btn:hover{border-color:var(--accent);color:var(--accent)}
 .btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}.btn.primary:hover{filter:brightness(1.08)}
 :root[data-theme="dark"] .btn.primary{color:#0B1220}
 .stack-label{padding:12px 0 6px}.stack{display:grid;gap:2px;margin:0 -6px}
@@ -1682,6 +1719,74 @@ JS = r"""
     refreshPreview();
   })();
   var pb=document.getElementById('print-btn'); if(pb){pb.addEventListener('click',function(){window.print();});}
+
+  /* Live layer: keeps the published page current without a rebuild.
+     /health and /model-info come from the live API (its CORS allows the Pages origin);
+     CI runs from the public GitHub Actions API (60 requests/hour per visitor, so every 2 min). */
+  var live=(function(){
+    var api=(document.body.dataset.api||'').replace(/\/+$/,'');
+    var local=location.protocol==='file:'||/^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname);
+    var pill=document.getElementById('live-pill'), agoEl=document.getElementById('live-ago');
+    var RUNS='https://api.github.com/repos/Rishi799/health-wellness-mlops/actions/runs?per_page=12';
+    var lastOk=0, lat=[], timers=[], busy=false;
+    function $(id){return document.getElementById(id);}
+    function e(t){return String(t==null?'':t).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
+    function setText(id,t){var el=$(id); if(el){el.textContent=t;}}
+    function setKpi(id,value,note,status){var k=$(id); if(!k){return;}
+      var v=k.querySelector('.kpi-value'), n=k.querySelector('.kpi-note'), dot=k.querySelector('.dot-status');
+      if(v&&v.textContent!==value){v.textContent=value; k.classList.remove('flash'); void k.offsetWidth; k.classList.add('flash');}
+      if(n&&note!=null){n.textContent=note;} if(dot&&status){dot.className='dot-status '+status;}}
+    function timed(url,ms){var ctrl=window.AbortController?new AbortController():null, t=ctrl?setTimeout(function(){ctrl.abort();},ms):0, t0=performance.now();
+      return fetch(url,{cache:'no-store',signal:ctrl?ctrl.signal:undefined}).then(function(r){clearTimeout(t); if(!r.ok){throw new Error('HTTP '+r.status);}
+        return r.json().then(function(j){return {json:j,ms:performance.now()-t0};});});}
+    function spark(){var svg=$('lv-spark'); if(!svg||lat.length<2){return;}
+      var max=Math.max.apply(null,lat.concat([100])), W=600, H=64, n=lat.length, step=W/(Math.max(n,30)-1);
+      var pts=lat.map(function(v,i){return (i*step).toFixed(1)+','+(H-4-(v/max)*(H-12)).toFixed(1);});
+      svg.innerHTML='<polyline fill="none" stroke="var(--accent)" stroke-width="2" vector-effect="non-scaling-stroke" points="'+pts.join(' ')+'"/>';
+      var s=lat.slice().sort(function(a,b){return a-b;});
+      setText('lv-spark-note','Response time over the last '+n+' checks · median '+Math.round(s[n>>1])+' ms · max '+Math.round(s[n-1])+' ms');}
+    function tick(){if(!lastOk){return;} var s=Math.round((Date.now()-lastOk)/1000);
+      agoEl.textContent=s<5?'just now':s<60?s+'s ago':Math.round(s/60)+' min ago'; pill.classList.toggle('stale',s>90);}
+    function pollApi(){if(!api||busy){return;} busy=true; if(!lastOk){agoEl.textContent='waking API…';}
+      Promise.all([timed(api+'/health',75000), timed(api+'/model-info',75000).catch(function(){return null;})]).then(function(res){
+        var h=res[0].json, info=res[1]&&res[1].json, ms=res[0].ms, ok=h.status==='healthy';
+        lat.push(ms); if(lat.length>30){lat.shift();} spark(); lastOk=Date.now(); tick();
+        setKpi('lv-status',h.status||'unknown',ok?'answering normally':(h.error||'check the service'),ok?'pass':'fail');
+        setKpi('lv-latency',Math.round(ms)+' ms','/health round trip from your browser',ms<1500?'pass':'warn');
+        setKpi('lv-model','v'+(h.model_version||'?'),info&&info.model_name||null,ok?'pass':'warn');
+        var c=info&&info.service_git_commit?String(info.service_git_commit).slice(0,7):null;
+        if(c){setKpi('lv-commit',c,'service build on Render','pass'); setText('dep-commit',c);}
+        setText('dep-health',h.status||'unknown'); setText('dep-model',String(h.model_version||'—')); setText('dep-checked',new Date().toLocaleTimeString());
+        var ap=$('api-pill'); if(ap){ap.innerHTML='<span class="dot-status '+(ok?'pass':'fail')+'"></span>API <b>'+e(h.status)+'</b>'+(ok?' · v'+e(h.model_version):'');}
+      }).catch(function(err){
+        setKpi('lv-status','unreachable',err&&err.name==='AbortError'?'no answer in 75 s (free plan may be waking)':'request failed','fail');
+        setText('dep-health','unreachable'); pill.classList.add('stale'); if(!lastOk){agoEl.textContent='API unreachable';}
+      }).then(function(){busy=false;});}
+    function runStatus(r){return r.conclusion==='success'?'pass':(r.conclusion==null||r.conclusion==='cancelled'||r.conclusion==='skipped')?'warn':'fail';}
+    function dur(r){var s=Math.round((new Date(r.updated_at)-new Date(r.run_started_at))/1000); if(!(s>=0)){return '—';}
+      return s>=60?Math.floor(s/60)+'m '+String(s%60).padStart(2,'0')+'s':s+'s';}
+    function when(iso){var d=new Date(iso); return isNaN(d)?'—':d.toLocaleString(undefined,{day:'2-digit',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit'});}
+    function pollCi(){var body=$('ci-rows'); if(!body){return;}
+      fetch(RUNS,{cache:'no-store'}).then(function(r){if(!r.ok){throw new Error('HTTP '+r.status);} return r.json();}).then(function(j){
+        var runs=j.workflow_runs||[]; if(!runs.length){return;}
+        body.innerHTML=runs.map(function(r){var word=(r.conclusion||r.status||'').replace(/_/g,' ');
+          return '<tr><td><span class="status-chip '+runStatus(r)+'">'+e(word)+'</span></td><td><strong>'+e(r.name)+'</strong> #'+e(r.run_number)+'<br><small>'+e((r.display_title||'').slice(0,70))+'</small></td>'
+            +'<td>'+e(r.head_branch)+'</td><td>'+e(r.event)+'</td><td><code>'+e((r.head_sha||'').slice(0,7))+'</code></td><td>'+e(when(r.run_started_at))+'</td>'
+            +'<td class="num">'+(r.status==='completed'?dur(r):'running')+'</td><td><a href="'+e(r.html_url)+'" target="_blank" rel="noopener" aria-label="Open run">↗</a></td></tr>';}).join('');
+        var ok=runs.filter(function(r){return r.conclusion==='success';}).length, first=runs[0];
+        setKpi('ci-k-total',String(runs.length),'latest GitHub Actions runs','info');
+        setKpi('ci-k-ok',ok+'/'+runs.length,'of the recent runs',ok===runs.length?'pass':'warn');
+        setKpi('ci-k-latest',(first.conclusion||first.status||'').replace(/_/g,' '),first.name+' on '+first.head_branch,first.conclusion==='success'?'pass':'warn');
+      }).catch(function(){/* rate-limited or offline: keep the last table */});}
+    function stop(){timers.forEach(clearInterval); timers=[];}
+    function start(){stop(); pollApi(); pollCi(); timers.push(setInterval(pollApi,30000), setInterval(pollCi,120000), setInterval(tick,1000));}
+    if(local||!pill){return null;}
+    pill.hidden=false; start();
+    document.addEventListener('visibilitychange',function(){if(document.hidden){stop();}else{start();}});
+    return {now:function(){pollApi(); pollCi();}};
+  })();
+  if(live&&document.body.dataset.mode!=='serve'){var rb=document.getElementById('refresh'), fresh=rb.cloneNode(true);
+    rb.parentNode.replaceChild(fresh,rb); fresh.setAttribute('data-tip','Check the live API and CI now'); fresh.addEventListener('click',function(){live.now();});}
 })();
 """
 
@@ -1695,10 +1800,10 @@ def render(d: dict) -> str:
     if live:
         h = live.get("health") or {}
         ok = h.get("status") == "healthy"
-        api_pill = (f'<span class="pill hide-sm"><span class="dot-status {"pass" if ok else "fail"}"></span>API <b>{esc(h.get("status", "unreachable"))}</b>'
+        api_pill = (f'<span class="pill hide-sm" id="api-pill"><span class="dot-status {"pass" if ok else "fail"}"></span>API <b>{esc(h.get("status", "unreachable"))}</b>'
                     + (f" · v{esc(str(h.get('model_version')))}" if ok else "") + "</span>")
     else:
-        api_pill = '<span class="pill hide-sm" data-tip="Build with --live to check the live API"><span class="dot-status"></span>API not checked</span>'
+        api_pill = '<span class="pill hide-sm" id="api-pill" data-tip="Build with --live to check the live API"><span class="dot-status"></span>API not checked</span>'
     names = {pid: (name, ic) for pid, name, ic in NAV}
     nav = "".join(f'<div class="nav-group"><div class="nav-label">{esc(group)}</div>'
                   + "".join(f'<a href="#{pid}" data-page="{pid}">{icon(names[pid][1])}<span>{esc(names[pid][0])}</span></a>' for pid in pids)
@@ -1752,7 +1857,7 @@ def render(d: dict) -> str:
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
 <style>{CSS}</style></head>
-<body data-mode="{esc(d.get('mode', 'file'))}" data-built="{esc(built_iso)}">
+<body data-mode="{esc(d.get('mode', 'file'))}" data-built="{esc(built_iso)}" data-api="{esc((d.get('live') or {}).get('url') or LIVE_API)}">
 <div class="app"><aside class="sidebar" aria-label="Main navigation">
 <div class="brand"><span class="brand-mark">{icon('logo', 18)}</span><div><strong>MediSentinel</strong><small>MLOps observability</small></div></div>
 <nav class="nav">{nav}</nav>
@@ -1763,7 +1868,8 @@ def render(d: dict) -> str:
 <button class="btn menu-btn" id="menu" type="button" aria-label="Open navigation">{icon('menu')}</button>
 <div class="crumbs"><span>MediSentinel</span><span>/</span><h1 id="page-title">Overview</h1></div>
 <div class="top-right"><span class="pill"><span class="dot-status {overall}"></span>Pipeline <b>{esc(overall_text)}</b></span>{api_pill}
-<span class="pill hide-sm" data-tip="Built {esc(d['generated'])} from commit {commit}">Updated <b id="ago" class="mono">{esc(d['generated'])}</b></span>
+<span class="pill live-pill" id="live-pill" hidden data-tip="Live data is polled from your browser"><span class="dot-status live"></span>Live <b id="live-ago" class="mono">connecting…</b></span>
+<span class="pill hide-sm" data-tip="Built {esc(d['generated'])} from commit {commit}">Built <b id="ago" class="mono">{esc(d['generated'])}</b></span>
 <button class="btn" id="theme-toggle" type="button" aria-pressed="false"><span>Dark</span></button>
 <button class="btn" id="refresh" type="button">{icon('refresh', 16)}<span>Refresh</span></button></div></header>
 {stepper(d, items)}</div>
