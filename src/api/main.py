@@ -23,6 +23,7 @@ import os
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request, Response, status
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from prometheus_client import CONTENT_TYPE_LATEST
 
@@ -192,6 +193,35 @@ async def request_id_and_latency_middleware(request: Request, call_next):
         },
     )
     return response
+
+
+# ---------------------------------------------------------------------------
+# CORS: lets the published pipeline dashboard call /predict from the browser
+# ---------------------------------------------------------------------------
+
+DEFAULT_CORS_ORIGINS = "https://rishi799.github.io"
+
+
+def cors_allowed_origins() -> list[str]:
+    """Browser origins allowed to call the API (comma-separated CORS_ALLOW_ORIGINS).
+
+    Defaults to the GitHub Pages dashboard only. Set the variable to an empty
+    string to disable cross-origin access. A wildcard is never accepted.
+    """
+    raw = os.environ.get("CORS_ALLOW_ORIGINS", DEFAULT_CORS_ORIGINS)
+    return [origin.strip().rstrip("/") for origin in raw.split(",") if origin.strip() and origin.strip() != "*"]
+
+
+# Added last so it is the outermost layer: preflight OPTIONS requests are answered
+# here and never reach the metrics middleware or the endpoints.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=cors_allowed_origins(),
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type", "X-Request-ID"],
+    expose_headers=["X-Request-ID"],
+    max_age=600,
+)
 
 
 # ---------------------------------------------------------------------------
