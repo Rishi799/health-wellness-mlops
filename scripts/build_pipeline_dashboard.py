@@ -332,7 +332,17 @@ def collect(root: Path, live: bool = False, registry: bool = False, api_url: str
     data["approval"] = " ".join(match.group(1).split()) if match else None
     data["governance_doc"] = bool(governance)
     release = re.search(r"## Release decision — v3 released.*?(?=\n## )", governance, re.S)
-    data["v3_release"] = {"pending": "_to be confirmed_" in release.group(0)} if release else None
+    data["v3_release"] = None
+    if release:
+        text = release.group(0)
+        approved = re.search(r"\*\*Approved by:\*\*\s*(.+?)(?:\n\s*\n|\Z)", text, re.S)
+        waiting = re.search(r"\*\*Pending confirmation:\*\*\s*(.+?)(?:\n\s*\n|\Z)", text, re.S)
+        waiting_text = " ".join(waiting.group(1).split()).strip("`. ") if waiting else ""
+        data["v3_release"] = {
+            "approved": " ".join(approved.group(1).split()) if approved else None,
+            "waiting": None if waiting_text.lower() in ("", "none") else waiting_text,
+        }
+        data["v3_release"]["pending"] = not data["v3_release"]["approved"] or bool(data["v3_release"]["waiting"])
     data["model_card"] = bool(read_text(root, "docs/model_card.md"))
     data["ci_monitoring"] = "monitor_batch" in read_text(root, ".github/workflows/ci.yml")
     data["cd_workflow"] = bool(read_text(root, ".github/workflows/cd.yml"))
@@ -475,12 +485,10 @@ def stages(d: dict) -> list[dict]:
                 "evidence": ["reports/retraining/comparison.json", "reports/retraining/promotion_decision.json"]})
     out.append({"id": "governance", "name": "Governance", "short": "Governance", "phase": 3,
                 "status": (WARN if (d.get("v3_release") or {}).get("pending") else PASS) if d.get("approval") else (WARN if d.get("governance_doc") else MISSING),
-                "headline": ("v3 release: approvals to record" if (d.get("v3_release") or {}).get("pending") else
-                             ("v3 release recorded" if d.get("v3_release") else "Release decision approved by the team")) if d.get("approval")
+                "headline": (_v3_headline(d.get("v3_release")) if d.get("v3_release") else "Release decision approved by the team") if d.get("approval")
                             else ("Approval pending" if d.get("governance_doc") else "not available"),
                 "facts": ([f"First review (keep v2) approved by {d['approval']}"] if d.get("approval") else []) +
-                         (["v3 released on 1 Dec 2026; reason and approvals to be added in governance.md"]
-                          if (d.get("v3_release") or {}).get("pending") else []) +
+                         _v3_facts(d.get("v3_release")) +
                          ["Model card, Fairlearn subgroup review and SHAP explanations",
                           "A person approves every model change in a reviewed pull request"],
                 "evidence": ["docs/governance.md", "docs/model_card.md"]})
@@ -756,6 +764,22 @@ def live_service_card(d) -> str:
              '<small id="lv-spark-note">Response-time history appears here while this page is open.</small></div>')
     return card("Live service", f'<div class="kpi-grid kpi-4">{tiles}</div>{spark}',
                 "Polled from your browser every 30 s · CI runs every 2 min. Pauses while the tab is hidden.", extra_class="live-card")
+
+
+def _v3_headline(rel: dict) -> str:
+    if not rel.get("approved"):
+        return "v3 release: approvals to record"
+    return "v3 release approved; confirmations pending" if rel.get("waiting") else "v3 release approved by the team"
+
+
+def _v3_facts(rel) -> list[str]:
+    if not rel:
+        return []
+    facts = [f"v3 release (1 Dec 2026) approved by {rel['approved']}" if rel.get("approved")
+             else "v3 released on 1 Dec 2026; approvals not yet recorded in governance.md"]
+    if rel.get("waiting"):
+        facts.append(f"Awaiting confirmation: {rel['waiting']}")
+    return facts
 
 
 def page_overview(d, items):
@@ -1379,7 +1403,7 @@ def page_registry(d):
         if served_version(d) == "3":
             pending = (d.get("v3_release") or {}).get("pending")
             decision = (f'<div class="decision{" pending" if pending else ""}"><strong>Released: v3 serves since 1 Dec 2026; v2 kept for rollback</strong>'
-                        f'<span>{esc(first)}.</span><span>{"v3 release reason and approvals: to be recorded in governance.md." if pending else "v3 release recorded in governance.md."}</span></div>')
+                        f'<span>{esc(first)}.</span><span>{esc(" ".join(_v3_facts(d.get("v3_release"))))}.</span></div>')
         elif d.get("approval"):
             decision = f'<div class="decision"><strong>Team decision: keep v2 as champion</strong><span>{esc(d["approval"])}</span></div>'
         else:

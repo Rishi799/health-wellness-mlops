@@ -154,7 +154,7 @@ and the drift we detected. Grafana is the second view, for the live service."
 | Change control | protected `main`: PR + one approval + required CI checks; thresholds change only by a reviewed decision |
 | Quality gate | hard rules (ROC-AUC ≥ 0.80, recall ≥ 0.75, +0.20 over Dummy, no leakage) block weaker models |
 | Human release approval | the trigger and promotion rule only make a model *eligible*; promotion needs a team decision in a reviewed PR |
-| Recorded decisions | 28 Nov 2026: keep v2 (approved by all four). 1 Dec 2026: v3 released through PR #60, v2 kept for rollback — reason and approvals to be added in governance.md |
+| Recorded decisions | 28 Nov 2026: keep v2 (approved by all four). 1 Dec 2026: v3 released through PR #60, v2 kept for rollback — approved by all four members on 1 December 2026 (reason in governance.md) |
 | Fairness and explainability | subgroup recall (Fairlearn) and SHAP on every candidate; weaknesses kept in issue #25 |
 | Privacy | no names or IDs in logs; request logs never contain health inputs; production would add access control and retention |
 | Audit trail | Git history, MLflow runs, DVC fingerprints, CI runs and artifacts, commit-tagged images |
