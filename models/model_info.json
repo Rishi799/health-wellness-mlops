@@ -1,8 +1,8 @@
 {
   "model_name": "cardiometabolic-risk-model",
-  "model_version": "2",
-  "source_run_id": "077b778198d448628bf29fbf8c4fd9e6",
-  "git_commit": "003e6893762a84d72f6b66d4874a705ab3584560",
+  "model_version": "3",
+  "source_run_id": "893b1b05690d4870ba99b0628355395f",
+  "git_commit": "8fcfdc5534d391c570c0bae7808372b27b50c006",
   "features": [
     "age",
     "sex",
@@ -28,10 +28,10 @@
   ],
   "decision_threshold": 0.5,
   "metrics": {
-    "test_roc_auc": 0.8502,
-    "test_recall": 0.827
+    "test_roc_auc": 0.8495,
+    "test_recall": 0.8062
   },
-  "test_roc_auc": 0.8502,
-  "test_recall": 0.827,
-  "export_date": "2026-11-03T14:05:15.820079+00:00"
+  "test_roc_auc": 0.8495,
+  "test_recall": 0.8062,
+  "export_date": "2026-11-30T18:48:48.170400+00:00"
 }

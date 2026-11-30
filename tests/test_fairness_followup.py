@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 @pytest.fixture
 def evidence():
     comparison = json.loads((ROOT / "reports/retraining/comparison.json").read_text())
-    info = json.loads((ROOT / "models/model_info.json").read_text())
+    info = json.loads((ROOT / followup.CHAMPION_EVIDENCE_PATH).read_text())
     assessments = {(model, cycle): json.loads(
         (ROOT / f"reports/fairness/{model}_{suffix}.json").read_text())
         for model in ("champion", "challenger") for cycle, suffix in followup.CYCLES.items()}
@@ -71,7 +71,7 @@ def test_interval_for_no_positives_is_unavailable():
 
 
 def test_cli_writes_aggregate_report_and_rejects_stale_success(tmp_path):
-    names = ["models/model_info.json", "reports/retraining/comparison.json"]
+    names = [followup.CHAMPION_EVIDENCE_PATH, "reports/retraining/comparison.json"]
     names.extend(f"reports/fairness/{model}_{suffix}.json"
                  for model in ("champion", "challenger") for suffix in followup.CYCLES.values())
     for name in names:

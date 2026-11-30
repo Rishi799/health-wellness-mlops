@@ -160,6 +160,15 @@ def test_load_champion_model_alias_failure_fallback_to_version():
         assert details["load_source"] == f"models:/{DEFAULT_MODEL_NAME}/2"
 
 
+def test_exact_version_load_failure_does_not_fall_back():
+    client = MagicMock()
+    with patch("mlflow.sklearn.load_model", side_effect=RuntimeError("Unavailable")) as load:
+        with pytest.raises(RuntimeError, match="Unavailable"):
+            load_champion_model(client=client, version="3")
+    load.assert_called_once_with(f"models:/{DEFAULT_MODEL_NAME}/3")
+    client.get_model_version_by_alias.assert_not_called()
+
+
 def test_get_feature_names_order(mock_pipeline):
     """Verify 21 feature names are extracted in the exact order."""
     features = get_feature_names(mock_pipeline)
@@ -279,7 +288,7 @@ def test_disk_exported_artifacts_validation():
         info = json.load(f)
 
     assert info["model_name"] == DEFAULT_MODEL_NAME
-    assert info["model_version"] in ["1", "2"]
+    assert info["model_version"].isdigit() and int(info["model_version"]) > 0
     assert len(info["features"]) == 21
     assert info["features"] == EXPECTED_FEATURES
     assert "source_run_id" in info and info["source_run_id"]

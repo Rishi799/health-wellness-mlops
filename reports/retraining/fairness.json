@@ -377,7 +377,7 @@
   "release_status": "Human review required; no champion, threshold or deployment change.",
   "source_report_sha256": {
     "reports/retraining/comparison.json": "20c2ca66a0c0eb4464257b7230669f0a23527595e81de1940eed7863b9d489da",
-    "models/model_info.json": "3f9b8af59e373f8500203d162812f99444e1ae7cd65fe8e8071951a359efaeed",
+    "reports/fairness/champion_v2_model_info.json": "3f9b8af59e373f8500203d162812f99444e1ae7cd65fe8e8071951a359efaeed",
     "reports/fairness/champion_2017.json": "6289ce333933ccabbaa3c9d7e78258f8b404e82e7023245d984b8522ed4da1b0",
     "reports/fairness/champion_2021.json": "33e8f1b788be495628da66f3cd944ca3e1a96ecc0e9b192461707a978a59ed18",
     "reports/fairness/challenger_2017.json": "f48e0bd56b00f29510c34303ebdd7377031932d3f514b151e99e33e3bf28cd42",

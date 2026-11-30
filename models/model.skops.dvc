@@ -1,5 +1,5 @@
 outs:
-- md5: 2b3f51261f58027084ae18a3144576bc
-  size: 230588
+- md5: 601c5847a101d809acf0fd858412e8e7
+  size: 232846
   hash: md5
   path: model.skops
