@@ -203,3 +203,11 @@ def test_grafana_public_url_rejects_non_http_scheme(monkeypatch):
     assert dash.grafana_public_url() is None
     page = dash.render(dash.collect(dash.ROOT))
     assert "javascript:alert(1)" not in page
+
+
+def test_page_has_live_layer_hooks():
+    """The published page polls the live API and GitHub Actions; these ids are what the script updates."""
+    page = dash.render(dash.collect(dash.ROOT))
+    for hook in ('id="live-pill"', 'id="lv-status"', 'id="lv-latency"', 'id="lv-model"', 'id="lv-commit"', 'id="lv-spark"',
+                 f'data-api="{dash.LIVE_API}"', "setInterval(pollApi,30000)", "visibilitychange"):
+        assert hook in page, hook
