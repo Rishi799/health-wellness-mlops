@@ -1,0 +1,345 @@
+{
+  "tool": "AIF360",
+  "aif360_version": "0.6.1",
+  "date": "2026-11-30T17:06:25.994165+00:00",
+  "favorable_label": "flagged at risk (1)",
+  "comparisons": {
+    "sex": "Women vs Men (reference)",
+    "age": "Age 20\u201339 vs Age 40+ (reference)"
+  },
+  "reading_guide": {
+    "disparate_impact": "compared selection rate / reference selection rate; 1 = parity; common range 0.8-1.25",
+    "statistical_parity_difference": "compared minus reference selection rate; 0 = parity",
+    "equal_opportunity_difference": "compared minus reference recall (true positive rate); 0 = parity",
+    "average_odds_difference": "mean of the TPR and FPR differences; 0 = parity",
+    "false_negative_rate_difference": "compared minus reference miss rate; 0 = parity",
+    "theil_index": "inequality of individual benefit across everyone; 0 = equal",
+    "note": "Ranges are common conventions for reading the numbers, not project release gates. Selection-rate measures also reflect true differences in base rates between groups."
+  },
+  "results": [
+    {
+      "model": "champion",
+      "holdout": "2017",
+      "holdout_label": "2017\u201318 original holdout",
+      "model_version": "2",
+      "source_run_id": "077b778198d448628bf29fbf8c4fd9e6",
+      "model_sha256": "26706222552f938c8afd53080ceba6a50fbe78778492c43bcdf051ad81879ce0",
+      "dataset": "test.csv",
+      "data_sha256": "fdde9e138a8a1f846cef5d3561fcf3cd15c864f8de50a8150a6a8c0b4545a5c2",
+      "n": 1108,
+      "threshold": 0.5,
+      "overall_theil_index": 0.09289573365782279,
+      "attributes": {
+        "sex": {
+          "compared_group": "Women",
+          "reference_group": "Men",
+          "compared": {
+            "n": 566,
+            "positives": 147,
+            "base_rate": 0.2597173144876325,
+            "selection_rate": 0.3586572438162544,
+            "true_positive_rate": 0.7687074829931972,
+            "false_positive_rate": 0.21479713603818615
+          },
+          "reference": {
+            "n": 542,
+            "positives": 142,
+            "base_rate": 0.26199261992619927,
+            "selection_rate": 0.4280442804428044,
+            "true_positive_rate": 0.8873239436619719,
+            "false_positive_rate": 0.265
+          },
+          "metrics": {
+            "disparate_impact": 0.8378975265017669,
+            "statistical_parity_difference": -0.06938703662654999,
+            "equal_opportunity_difference": -0.11861646066877463,
+            "average_odds_difference": -0.08440966231529425,
+            "false_negative_rate_difference": 0.11861646066877456
+          },
+          "outside_reference_range": [
+            "equal_opportunity_difference",
+            "false_negative_rate_difference"
+          ],
+          "base_rate_ratio": 0.9913153834668791
+        },
+        "age": {
+          "compared_group": "Age 20\u201339",
+          "reference_group": "Age 40+",
+          "compared": {
+            "n": 358,
+            "positives": 17,
+            "base_rate": 0.04748603351955307,
+            "selection_rate": 0.008379888268156424,
+            "true_positive_rate": 0.11764705882352941,
+            "false_positive_rate": 0.002932551319648094
+          },
+          "reference": {
+            "n": 750,
+            "positives": 272,
+            "base_rate": 0.3626666666666667,
+            "selection_rate": 0.576,
+            "true_positive_rate": 0.8713235294117647,
+            "false_positive_rate": 0.40794979079497906
+          },
+          "metrics": {
+            "disparate_impact": 0.014548417132216015,
+            "statistical_parity_difference": -0.5676201117318436,
+            "equal_opportunity_difference": -0.7536764705882353,
+            "average_odds_difference": -0.5793468550317831,
+            "false_negative_rate_difference": 0.7536764705882353
+          },
+          "outside_reference_range": [
+            "disparate_impact",
+            "statistical_parity_difference",
+            "equal_opportunity_difference",
+            "average_odds_difference",
+            "false_negative_rate_difference"
+          ],
+          "base_rate_ratio": 0.13093575418994413
+        }
+      }
+    },
+    {
+      "model": "champion",
+      "holdout": "2021",
+      "holdout_label": "2021\u201323 later holdout",
+      "model_version": "2",
+      "source_run_id": "077b778198d448628bf29fbf8c4fd9e6",
+      "model_sha256": "26706222552f938c8afd53080ceba6a50fbe78778492c43bcdf051ad81879ce0",
+      "dataset": "test_2021.csv",
+      "data_sha256": "2e3359b44ac8fdd73fff1b4d3beb3f3f518ddbc30dfd7ffb7883d81513864251",
+      "n": 1557,
+      "threshold": 0.5,
+      "overall_theil_index": 0.09705096809794714,
+      "attributes": {
+        "sex": {
+          "compared_group": "Women",
+          "reference_group": "Men",
+          "compared": {
+            "n": 817,
+            "positives": 186,
+            "base_rate": 0.22766217870257038,
+            "selection_rate": 0.3598531211750306,
+            "true_positive_rate": 0.7795698924731183,
+            "false_positive_rate": 0.23613312202852615
+          },
+          "reference": {
+            "n": 740,
+            "positives": 201,
+            "base_rate": 0.2716216216216216,
+            "selection_rate": 0.47162162162162163,
+            "true_positive_rate": 0.8557213930348259,
+            "false_positive_rate": 0.32838589981447125
+          },
+          "metrics": {
+            "disparate_impact": 0.763012348623274,
+            "statistical_parity_difference": -0.11176850044659103,
+            "equal_opportunity_difference": -0.07615150056170761,
+            "average_odds_difference": -0.08420213917382635,
+            "false_negative_rate_difference": 0.07615150056170758
+          },
+          "outside_reference_range": [
+            "disparate_impact",
+            "statistical_parity_difference"
+          ],
+          "base_rate_ratio": 0.8381592648751347
+        },
+        "age": {
+          "compared_group": "Age 20\u201339",
+          "reference_group": "Age 40+",
+          "compared": {
+            "n": 411,
+            "positives": 14,
+            "base_rate": 0.0340632603406326,
+            "selection_rate": 0.012165450121654502,
+            "true_positive_rate": 0.07142857142857142,
+            "false_positive_rate": 0.010075566750629723
+          },
+          "reference": {
+            "n": 1146,
+            "positives": 373,
+            "base_rate": 0.3254799301919721,
+            "selection_rate": 0.5567190226876091,
+            "true_positive_rate": 0.8471849865951743,
+            "false_positive_rate": 0.4165588615782665
+          },
+          "metrics": {
+            "disparate_impact": 0.021852046770244608,
+            "statistical_parity_difference": -0.5445535725659546,
+            "equal_opportunity_difference": -0.7757564151666029,
+            "average_odds_difference": -0.5911198549971198,
+            "false_negative_rate_difference": 0.7757564151666029
+          },
+          "outside_reference_range": [
+            "disparate_impact",
+            "statistical_parity_difference",
+            "equal_opportunity_difference",
+            "average_odds_difference",
+            "false_negative_rate_difference"
+          ],
+          "base_rate_ratio": 0.10465548619400794
+        }
+      }
+    },
+    {
+      "model": "challenger",
+      "holdout": "2017",
+      "holdout_label": "2017\u201318 original holdout",
+      "model_version": "3",
+      "source_run_id": "893b1b05690d4870ba99b0628355395f",
+      "model_sha256": "c98f69a4d25ec8a33f03808b4d64ff3294c48f904b6a79cd79dd8e39e0df3201",
+      "dataset": "test.csv",
+      "data_sha256": "fdde9e138a8a1f846cef5d3561fcf3cd15c864f8de50a8150a6a8c0b4545a5c2",
+      "registry_source": "models:/m-50a74efae56d457d82cca6319312fdbd",
+      "n": 1108,
+      "threshold": 0.5,
+      "overall_theil_index": 0.09776690986383006,
+      "attributes": {
+        "sex": {
+          "compared_group": "Women",
+          "reference_group": "Men",
+          "compared": {
+            "n": 566,
+            "positives": 147,
+            "base_rate": 0.2597173144876325,
+            "selection_rate": 0.3462897526501767,
+            "true_positive_rate": 0.7687074829931972,
+            "false_positive_rate": 0.19809069212410502
+          },
+          "reference": {
+            "n": 542,
+            "positives": 142,
+            "base_rate": 0.26199261992619927,
+            "selection_rate": 0.41697416974169743,
+            "true_positive_rate": 0.8450704225352113,
+            "false_positive_rate": 0.265
+          },
+          "metrics": {
+            "disparate_impact": 0.8304825041433441,
+            "statistical_parity_difference": -0.07068441709152073,
+            "equal_opportunity_difference": -0.07636293954201401,
+            "average_odds_difference": -0.0716361237089545,
+            "false_negative_rate_difference": 0.07636293954201401
+          },
+          "outside_reference_range": [],
+          "base_rate_ratio": 0.9913153834668791
+        },
+        "age": {
+          "compared_group": "Age 20\u201339",
+          "reference_group": "Age 40+",
+          "compared": {
+            "n": 358,
+            "positives": 17,
+            "base_rate": 0.04748603351955307,
+            "selection_rate": 0.027932960893854747,
+            "true_positive_rate": 0.17647058823529413,
+            "false_positive_rate": 0.020527859237536656
+          },
+          "reference": {
+            "n": 750,
+            "positives": 272,
+            "base_rate": 0.3626666666666667,
+            "selection_rate": 0.5493333333333333,
+            "true_positive_rate": 0.8455882352941176,
+            "false_positive_rate": 0.3807531380753138
+          },
+          "metrics": {
+            "disparate_impact": 0.05084883657861908,
+            "statistical_parity_difference": -0.5214003724394786,
+            "equal_opportunity_difference": -0.6691176470588235,
+            "average_odds_difference": -0.5146714629483004,
+            "false_negative_rate_difference": 0.6691176470588235
+          },
+          "outside_reference_range": [
+            "disparate_impact",
+            "statistical_parity_difference",
+            "equal_opportunity_difference",
+            "average_odds_difference",
+            "false_negative_rate_difference"
+          ],
+          "base_rate_ratio": 0.13093575418994413
+        }
+      }
+    },
+    {
+      "model": "challenger",
+      "holdout": "2021",
+      "holdout_label": "2021\u201323 later holdout",
+      "model_version": "3",
+      "source_run_id": "893b1b05690d4870ba99b0628355395f",
+      "model_sha256": "c98f69a4d25ec8a33f03808b4d64ff3294c48f904b6a79cd79dd8e39e0df3201",
+      "dataset": "test_2021.csv",
+      "data_sha256": "2e3359b44ac8fdd73fff1b4d3beb3f3f518ddbc30dfd7ffb7883d81513864251",
+      "registry_source": "models:/m-50a74efae56d457d82cca6319312fdbd",
+      "n": 1557,
+      "threshold": 0.5,
+      "overall_theil_index": 0.09579156270606869,
+      "attributes": {
+        "sex": {
+          "compared_group": "Women",
+          "reference_group": "Men",
+          "compared": {
+            "n": 817,
+            "positives": 186,
+            "base_rate": 0.22766217870257038,
+            "selection_rate": 0.3623011015911873,
+            "true_positive_rate": 0.7741935483870968,
+            "false_positive_rate": 0.24088748019017434
+          },
+          "reference": {
+            "n": 740,
+            "positives": 201,
+            "base_rate": 0.2716216216216216,
+            "selection_rate": 0.4472972972972973,
+            "true_positive_rate": 0.8606965174129353,
+            "false_positive_rate": 0.29313543599257885
+          },
+          "metrics": {
+            "disparate_impact": 0.8099782935875486,
+            "statistical_parity_difference": -0.08499619570611,
+            "equal_opportunity_difference": -0.08650296902583854,
+            "average_odds_difference": -0.06937546241412153,
+            "false_negative_rate_difference": 0.08650296902583854
+          },
+          "outside_reference_range": [],
+          "base_rate_ratio": 0.8381592648751347
+        },
+        "age": {
+          "compared_group": "Age 20\u201339",
+          "reference_group": "Age 40+",
+          "compared": {
+            "n": 411,
+            "positives": 14,
+            "base_rate": 0.0340632603406326,
+            "selection_rate": 0.0364963503649635,
+            "true_positive_rate": 0.21428571428571427,
+            "false_positive_rate": 0.030226700251889168
+          },
+          "reference": {
+            "n": 1146,
+            "positives": 373,
+            "base_rate": 0.3254799301919721,
+            "selection_rate": 0.5340314136125655,
+            "true_positive_rate": 0.8418230563002681,
+            "false_positive_rate": 0.3855109961190168
+          },
+          "metrics": {
+            "disparate_impact": 0.06834120509517674,
+            "statistical_parity_difference": -0.49753506324760194,
+            "equal_opportunity_difference": -0.6275373420145538,
+            "average_odds_difference": -0.4914108189408407,
+            "false_negative_rate_difference": 0.6275373420145538
+          },
+          "outside_reference_range": [
+            "disparate_impact",
+            "statistical_parity_difference",
+            "equal_opportunity_difference",
+            "average_odds_difference",
+            "false_negative_rate_difference"
+          ],
+          "base_rate_ratio": 0.10465548619400794
+        }
+      }
+    }
+  ]
+}

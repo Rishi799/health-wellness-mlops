@@ -51,6 +51,7 @@ dulwich==1.2.17
 dvc==3.67.1
 evidently==0.7.17
 fairlearn==0.15.0
+aif360==0.6.1
 shap==0.51.0
 dvc-data==3.18.3
 dvc-http==2.32.0
